@@ -1,10 +1,10 @@
-# Build the release: compile ClaudeStats.exe (icon + version) and assemble a GREEN package.
+﻿# Build the release: compile ClaudeStats.exe (icon + version) and assemble a GREEN package.
 # No embedded-payload installer: the old self-extracting ClaudeStatsSetup.exe (PE resource payload,
 # self-copy to uninstall.exe, registry/startup writes) tripped Microsoft Defender's dropper heuristics,
 # so the package ships plain files + plain-text PowerShell scripts (install.ps1 / uninstall.ps1 / install.cmd).
 $ErrorActionPreference = 'Stop'
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ver = '1.5.0'
+$ver = '1.5.1'
 $dist = Join-Path $src "dist\ClaudeStats-$ver"
 $zip = Join-Path $src "dist\ClaudeStats-$ver-win64.zip"
 

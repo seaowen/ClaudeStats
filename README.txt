@@ -1,5 +1,25 @@
 ClaudeStats —— Claude Desktop 余额 / 套餐 / Token / 速度 / 耗时统计挂件
 ======================================================================
+v1.5.1（2026-12-27）：精简托盘右键菜单 + 启动与显示提速
+--------------------------------------------------------------------
+  · 托盘右键菜单去掉最上方的套餐/会话摘要文字行，精简为：
+      关闭悬浮窗（或 打开悬浮窗） / 展开 · 收起详情 / 复制统计摘要 / ── / 退出 ClaudeStats
+    实时摘要仍可在鼠标悬停托盘图标时的提示（tooltip）中看到
+  · 启动提速：
+      - 详情面板改为首次展开时才构建（之前每次启动都要提前搭好整块面板）
+      - 托盘图标推迟到窗口显示并完成首次定位之后创建（不挡在启动关键路径上）
+      - 冷启动到统计条可见约 1.3 秒（原约 1.5 秒），剩余时间主要是 WPF 首次初始化
+  · Claude / Codex 切换与显示提速：
+      - 数据引擎拆成两个独立后台线程：「界面线程」只读本地数据并构建快照，
+        「网络线程」负责全部网关 HTTP 请求——网关慢或超时不再卡住统计条刷新
+      - 每个刷新周期分两步：先立刻用本地数据出一版快照（几毫秒内送达界面并停靠），
+        再跑 UI Automation 取输入框与回复标签、补充后二次送达
+      - 切换 Claude ↔ Codex、重新打开/还原窗口、从托盘重新显示悬浮窗时
+        立即唤醒刷新（不再等下一个 1 秒周期），新应用的数据在约 0.3–0.6 秒内出现
+      - 网关用量改为增量拉取：每 4 秒只看最新几页、遇到已知请求即停（原来是整会话重拉）
+      - 会话记录扫描按「修改时间 + 文件长度」缓存解析结果，未变化的文件不再重复解析
+      - 统计条与每轮卡片使用显示签名缓存：数据未变化时跳过 WPF 界面重建
+  · 版本号 1.5.0 → 1.5.1（ClaudeStats-1.5.1-win64.zip）
 v1.1.0（2026-12-26）：适配 OpenCode Go 套餐 + 各类订阅套餐的窗口额度
 --------------------------------------------------------------------
   · magpie 的 /v1/magpie/quotas 新增了 kind=plan 的订阅账号（如 OpenCode Go：
@@ -178,8 +198,8 @@ v1.2.0（2026-12-26）：悬浮统计条移到输入框上方并左对齐
    · 蓝→绿渐变圆角"¥"图标；悬停提示实时显示
      "余额 9.70元 | 会话 7994.4万 token·0.500元 · 本轮 2分1秒"（≤63 字符）
    · 左键单击 = 展开 / 收起详情面板
-   · 右键菜单：实时摘要标题（不可点）、展开/收起详情、复制统计摘要（整段统计+每轮明细
-     复制到剪贴板）、退出 ClaudeStats
+   · 右键菜单：关闭悬浮窗 / 打开悬浮窗、展开/收起详情、复制统计摘要（整段统计+每轮明细
+     复制到剪贴板）、退出 ClaudeStats（v1.5.1 起不再带顶部摘要标题行）
    · 若图标被 Windows 收进右下角 ^ 隐藏区，点开 ^ 把它拖到任务栏即可常显
 
 中文单位
@@ -213,20 +233,22 @@ lastFocusedAt 最大的非归档会话；在 Claude 侧边栏切换对话时自�
   · 支持浅色 / 深色主题（跟随 Windows"应用模式"）。
   · 开机自启：已设置，%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ClaudeStats.lnk
   · 环境变量 CLAUDESTATS_EXPANDED=1 启动时默认展开（调试用）。
+  · 环境变量 CLAUDESTATS_TRACE=1 启动时把启动与刷新耗时写入
+    %TEMP%\ClaudeStats-trace.log（排查性能问题用，平时无需设置）。
 
-文件与打包（v1.5.0 · 绿色包）
+文件与打包（v1.5.1 · 绿色包）
 -----------------------------
   源码与构建（本目录）：
     ClaudeStats.cs           主程序源码（C# 5）
-    AssemblyInfo.cs          版本信息（Product/Title/Version 1.5.0.0）
+    AssemblyInfo.cs          版本信息（Product/Title/Version 1.5.1.0）
     app.manifest             清单（DPI 感知，Per-Monitor DPI）
     claude-stats.ico         应用图标（16/32/48/64/256）
     ClaudeStats.exe.config   运行时配置
     build.ps1                重新编译主程序：powershell -ExecutionPolicy Bypass -File build.ps1
-    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.5.0\ 与 zip
+    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.5.1\ 与 zip
     install.ps1 / install.cmd      安装脚本（纯文本 PowerShell）
     uninstall.ps1                  卸载脚本（纯文本 PowerShell，安装时复制到安装目录）
-  dist\ClaudeStats-1.5.0\ 与 dist\ClaudeStats-1.5.0-win64.zip 内含：
+  dist\ClaudeStats-1.5.1\ 与 dist\ClaudeStats-1.5.1-win64.zip 内含：
     ClaudeStats.exe / ClaudeStats.exe.config / claude-stats.ico / README.txt
     install.cmd / install.ps1 / uninstall.ps1
 

@@ -341,7 +341,7 @@ namespace ClaudeStats
     }
     class RowInfo
     {
-        public string ResponseId, Session, Kind; public double Cost, Ms;
+        public string ResponseId, Session, Kind, Provider, Host, T; public double Cost, Ms, RouteId;
     }
     class TurnSnap
     {
@@ -393,13 +393,24 @@ namespace ClaudeStats
         const string BaseUrl = "http://127.0.0.1:3425";
         readonly Action<Snapshot> deliver;
         readonly string sessionsRoot, projectsRoot;
-        Timer timer; int busy;
-        DateTime lastQuotaFetch = DateTime.MinValue, lastSidFetch = DateTime.MinValue, lastGlobalFetch = DateTime.MinValue;
-
+        // two background threads: the engine thread builds and delivers snapshots (local files + UI Automation),
+        // the net thread talks to the magpie gateway. Network latency never delays the bar / panel updates.
+        readonly AutoResetEvent wake = new AutoResetEvent(false);
+        readonly AutoResetEvent netWake = new AutoResetEvent(false);
+        Thread worker, netWorker;
+        volatile bool stopped;
+        readonly object netLock = new object();     // guards the network caches below
+        DateTime lastQuotaFetch = DateTime.MinValue, lastSidFetch = DateTime.MinValue, lastGlobalFetch = DateTime.MinValue, lastCodexFetch = DateTime.MinValue;
         List<QuotaItem> gBalances; List<PlanQuota> gPlans = new List<PlanQuota>();   // gBalances null = never loaded
         readonly Dictionary<string, double> costByResp = new Dictionary<string, double>();
         readonly Dictionary<string, double> msByResp = new Dictionary<string, double>();
         List<RowInfo> sidRows; string sidRowsFor = "";
+        string lastQuotaSig = "";
+        // net-thread-only incremental row state (newest-first API: refresh only reads rows until it meets a known one)
+        string netClaudeSid = ""; bool netClaudeLoaded; List<RowInfo> netClaudeRows = new List<RowInfo>(); readonly HashSet<string> netClaudeSeen = new HashSet<string>();
+        string netCodexSid = ""; bool netCodexLoaded; readonly HashSet<string> netCodexSeen = new HashSet<string>();
+        // identifiers published by the engine thread for the net thread
+        volatile string pubApp = "claude", pubClaudeSid = "", pubCodexSid = "";
         readonly Dictionary<string, SessionState> states = new Dictionary<string, SessionState>();
         SessionRec activeRec; string activePath;
         string lastDetailsKey = ""; long detailsVersion = 0;
@@ -409,7 +420,25 @@ namespace ClaudeStats
         // Codex Desktop (ChatGPT app, Codex mode): threads in ~/.codex/sessions/**/rollout-*<sid>.jsonl
         readonly string codexSessionsRoot, codexIndexFile;
         CodexState codex;
-        List<RowInfo> codexRows; string codexRowsFor = ""; DateTime lastCodexRowsFetch = DateTime.MinValue;
+        // caches for the hot path (engine thread only)
+        class RecCacheEntry { public DateTime WriteUtc; public long Length; public SessionRec Rec; }
+        readonly Dictionary<string, RecCacheEntry> recCache = new Dictionary<string, RecCacheEntry>();
+        List<string[]> codexIndex; DateTime codexIndexWrite = DateTime.MinValue; long codexIndexLen = -1;
+        // last UI Automation results (reused by the fast snapshot so the bar can refresh before UIA answers)
+        IntPtr uiHwnd = IntPtr.Zero; List<ChipInfo> lastChips = new List<ChipInfo>();
+        bool hasLastComp; int lastCompL, lastCompT, lastCompR, lastCompB; string lastDocTitle = "";
+        public static readonly bool Trace = Environment.GetEnvironmentVariable("CLAUDESTATS_TRACE") == "1";
+        public static void TraceLog(string msg)
+        {
+            if (!Trace) return;
+            try
+            {
+                lock (TraceLock) { File.AppendAllText(Path.Combine(Path.GetTempPath(), "ClaudeStats-trace.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " T+" + Program.Clock.ElapsedMilliseconds + "ms " + msg + "\r\n"); }
+            }
+            catch (Exception) { }
+        }
+        static readonly object TraceLock = new object();
+        static double Ms(long a, long b) { return (b - a) * 1000.0 / Stopwatch.Frequency; }
 
         public DataEngine(Action<Snapshot> deliver)
         {
@@ -421,42 +450,65 @@ namespace ClaudeStats
             codexSessionsRoot = Path.Combine(home, ".codex", "sessions");
             codexIndexFile = Path.Combine(home, ".codex", "session_index.jsonl");
         }
-        public void Start() { timer = new Timer(delegate { Tick(); }, null, 50, 1000); }
-        public void Stop() { if (timer != null) timer.Dispose(); }
-
-        void Tick()
+        public void Start()
         {
-            if (Interlocked.Exchange(ref busy, 1) == 1) return;
-            try { DoTick(); }
-            catch (Exception) { }
-            finally { Interlocked.Exchange(ref busy, 0); }
+            stopped = false;
+            worker = new Thread(EngineLoop); worker.IsBackground = true; worker.Name = "ClaudeStats-engine"; worker.Start();
+            netWorker = new Thread(NetLoop); netWorker.IsBackground = true; netWorker.Name = "ClaudeStats-net"; netWorker.Start();
+        }
+        public void Stop()
+        {
+            stopped = true;
+            try { wake.Set(); } catch (Exception) { }
+            try { netWake.Set(); } catch (Exception) { }
+        }
+        // wake the engine right away (app window appeared / focus switched) instead of waiting for the next tick
+        public void RequestRefresh()
+        {
+            try { wake.Set(); } catch (Exception) { }
+            try { netWake.Set(); } catch (Exception) { }
+        }
+        void EngineLoop()
+        {
+            while (!stopped)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                try { DoTick(); } catch (Exception ex) { if (Trace) TraceLog("eng ex " + ex.ToString()); }
+                int elapsed = (int)((Stopwatch.GetTimestamp() - t0) * 1000L / Stopwatch.Frequency);
+                int wait = 1000 - elapsed;
+                if (wait < 40) wait = 40;
+                try { wake.WaitOne(wait); } catch (Exception) { Thread.Sleep(200); }
+            }
+        }
+        void Deliver(Snapshot snap)
+        {
+            Action<Snapshot> d = deliver;
+            if (d != null) d(snap);
+        }
+        Snapshot BuildCurrent(DateTime now, string app)
+        {
+            lock (netLock) { return app == "codex" ? BuildCodexSnapshot(now) : BuildSnapshot(now); }
         }
 
         void DoTick()
         {
             DateTime now = DateTime.UtcNow;
+            long t0 = Stopwatch.GetTimestamp();
 
-            // 1. which conversation is focused in Claude Desktop
+            // 1. which conversation is focused in Claude Desktop (cached per-file scan)
             SessionRec rec = FindActiveSession();
             if (rec != null)
             {
                 if (activeRec == null || rec.CliSid != activeRec.CliSid)
                 {
                     activeRec = rec; activePath = FindTranscript(rec);
-                    sidRows = null; sidRowsFor = ""; lastSidFetch = DateTime.MinValue;
                 }
                 else activeRec = rec;
             }
             else activeRec = null;
+            pubClaudeSid = activeRec != null ? activeRec.CliSid : "";
 
-            // 2. quotas / balance
-            if (gBalances == null || (now - lastQuotaFetch).TotalSeconds >= 4)
-            {
-                lastQuotaFetch = now;
-                FetchQuotas();
-            }
-
-            // 3. transcript
+            // 2. transcript (incremental tail read)
             SessionState st = null;
             if (activeRec != null && activePath != null)
             {
@@ -469,64 +521,71 @@ namespace ClaudeStats
                 RefreshTranscript(st);
             }
 
-            // 4. request rows (cost / timing), matched to transcript message ids
-            if (ActiveApp != "codex")
-            {
-                if (costByResp.Count == 0 || (now - lastGlobalFetch).TotalSeconds >= 45)
-                {
-                    lastGlobalFetch = now;
-                    try
-                    {
-                        List<RowInfo> rows = FetchRows("claude-desktop", null, 300);
-                        foreach (RowInfo r in rows) Remember(r);
-                    }
-                    catch (Exception) { }
-                }
-                if (activeRec != null)
-                {
-                    if (sidRowsFor != activeRec.CliSid || sidRows == null || (now - lastSidFetch).TotalSeconds >= 4)
-                    {
-                        sidRowsFor = activeRec.CliSid; lastSidFetch = now;
-                        try
-                        {
-                            List<RowInfo> rows = FetchRows("claude-desktop", activeRec.CliSid, 2000);
-                            sidRows = rows;
-                            foreach (RowInfo r in rows) Remember(r);
-                        }
-                        catch (Exception) { if (sidRows == null) sidRows = new List<RowInfo>(); }
-                    }
-                }
-            }
-
-            // 5. snapshot of the active app; composer rect (+ document title for Codex) via UI Automation
+            // read the docked app / window once so a focus switch in the middle of the tick cannot mix the two apps
+            string app = ActiveApp;
+            bool isCodex = app == "codex";
             IntPtr hwnd = AppHwnd;
-            string docTitle = "";
-            int aL, aT, aR, aB;
-            bool compOk = QueryComposer(hwnd, out aL, out aT, out aR, out aB, out docTitle);
-            Snapshot snap;
-            if (ActiveApp == "codex")
+            if (hwnd != uiHwnd) { uiHwnd = hwnd; lastChips = new List<ChipInfo>(); hasLastComp = false; lastDocTitle = ""; }
+            if (isCodex)
             {
-                TickCodex(now, docTitle);
-                snap = BuildCodexSnapshot(now);
-                snap.Chips = QueryCodexChips(snap);
+                TickCodex(now, lastDocTitle);
+                pubCodexSid = codex != null ? (codex.sid ?? "") : "";
             }
-            else
+            pubApp = app;
+
+            // 3. fast path: local data + cached gateway data -> delivered immediately, so the bar / panel never wait
+            //    for UI Automation or the magpie gateway
+            Snapshot quick = BuildCurrent(now, app);
+            if (hasLastComp)
             {
-                snap = BuildSnapshot(now);
-                snap.Chips = QueryChips(snap);
+                quick.HasComposer = true; quick.CompL = lastCompL; quick.CompT = lastCompT; quick.CompR = lastCompR; quick.CompB = lastCompB;
             }
-            if (compOk) { snap.HasComposer = true; snap.CompL = aL; snap.CompT = aT; snap.CompR = aR; snap.CompB = aB; }
-            Action<Snapshot> d = deliver;
-            if (d != null) d(snap);
+            quick.Chips = lastChips;
+            Deliver(quick);
+            long t1 = Stopwatch.GetTimestamp();
+
+            // 4. UI Automation: composer rect (+ document title for Codex) and per-reply footer chips
+            if (hwnd != IntPtr.Zero)
+            {
+                string docTitle = ""; int aL, aT, aR, aB;
+                long u0 = Stopwatch.GetTimestamp();
+                bool compOk = QueryComposer(hwnd, out aL, out aT, out aR, out aB, out docTitle);
+                long u1 = Stopwatch.GetTimestamp();
+                if (isCodex && docTitle != lastDocTitle)
+                {
+                    lastDocTitle = docTitle;
+                    TickCodex(now, docTitle);
+                    pubCodexSid = codex != null ? (codex.sid ?? "") : "";
+                }
+                Snapshot snap = BuildCurrent(now, app);
+                if (compOk)
+                {
+                    snap.HasComposer = true; snap.CompL = aL; snap.CompT = aT; snap.CompR = aR; snap.CompB = aB;
+                    hasLastComp = true; lastCompL = aL; lastCompT = aT; lastCompR = aR; lastCompB = aB;
+                }
+                else if (hasLastComp)
+                {
+                    snap.HasComposer = true; snap.CompL = lastCompL; snap.CompT = lastCompT; snap.CompR = lastCompR; snap.CompB = lastCompB;
+                }
+                snap.Chips = isCodex ? QueryCodexChips(snap) : QueryChips(snap);
+                lastChips = snap.Chips;
+                long u2 = Stopwatch.GetTimestamp();
+                Deliver(snap);
+                if (Trace) TraceLog("tick app=" + app + " quick=" + Ms(t0, t1).ToString("0.0") + "ms composer=" + Ms(u0, u1).ToString("0") + "ms chips=" + Ms(u1, u2).ToString("0") + "ms compOk=" + compOk + " chips=" + snap.Chips.Count + " turns=" + snap.Turns.Count + " tok=" + (long)snap.TotalTok);
+            }
+            else if (Trace) TraceLog("tick app=" + app + " quick=" + Ms(t0, t1).ToString("0.0") + "ms (no window)");
         }
 
         // ---- Codex Desktop (ChatGPT app, Codex mode) data --------------------------
+        // parsed index, cached by file write time / length (it is read several times per tick)
         List<string[]> ReadCodexIndex()
         {
             var list = new List<string[]>();
             try
             {
                 if (!File.Exists(codexIndexFile)) return list;
+                FileInfo fi = new FileInfo(codexIndexFile);
+                if (codexIndex != null && codexIndexWrite == fi.LastWriteTimeUtc && codexIndexLen == fi.Length) return codexIndex;
                 using (var fs = new FileStream(codexIndexFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (var sr = new StreamReader(fs, Encoding.UTF8))
                 {
@@ -545,6 +604,7 @@ namespace ClaudeStats
                         catch (Exception) { }
                     }
                 }
+                codexIndex = list; codexIndexWrite = fi.LastWriteTimeUtc; codexIndexLen = fi.Length;
             }
             catch (Exception) { }
             return list;
@@ -605,22 +665,10 @@ namespace ClaudeStats
                 codex = new CodexState();
                 codex.sid = wanted; codex.title = CodexTitleFor(wanted, docTitle);
                 codex.path = FindRollout(wanted);
-                codexRows = null; codexRowsFor = ""; lastCodexRowsFetch = DateTime.MinValue;
             }
             if (codex == null) return;
             if (string.IsNullOrEmpty(codex.title) && !string.IsNullOrEmpty(docTitle)) codex.title = docTitle;
             RefreshCodexRollout(codex);
-            if (codexRowsFor != codex.sid || codexRows == null || (now - lastCodexRowsFetch).TotalSeconds >= 4)
-            {
-                codexRowsFor = codex.sid; lastCodexRowsFetch = now;
-                try
-                {
-                    List<RowInfo> rows = FetchRows("codex", codex.sid, 1000);
-                    codexRows = rows;
-                    foreach (RowInfo r in rows) Remember(r);
-                }
-                catch (Exception) { if (codexRows == null) codexRows = new List<RowInfo>(); }
-            }
         }
         void RefreshCodexRollout(CodexState st)
         {
@@ -859,7 +907,7 @@ namespace ClaudeStats
             {
                 Turn t = turns[idx];
                 var ts = new TurnSnap();
-                ts.Index = idx + 1; ts.Start = t.start; ts.Prompt = t.prompt;
+                ts.Index = idx + 1; ts.Start = t.start; ts.Prompt = t.prompt ?? "";
                 ts.FinalText = t.replyText ?? ""; ts.EndUtc = t.replyTs;
                 foreach (MsgInfo m in t.msgs)
                 {
@@ -883,15 +931,19 @@ namespace ClaudeStats
             return snap;
         }
 
-        void Remember(RowInfo r)
+        // returns true when the row added something new (caller holds netLock)
+        bool Remember(RowInfo r)
         {
-            if (string.IsNullOrEmpty(r.ResponseId)) return;
-            double old;
-            if (!costByResp.TryGetValue(r.ResponseId, out old)) costByResp[r.ResponseId] = r.Cost;
-            if (r.Ms > 0) { if (!msByResp.TryGetValue(r.ResponseId, out old)) msByResp[r.ResponseId] = r.Ms; }
+            if (string.IsNullOrEmpty(r.ResponseId)) return false;
+            double old; bool changed = false;
+            if (!costByResp.TryGetValue(r.ResponseId, out old)) { costByResp[r.ResponseId] = r.Cost; changed = true; }
+            if (r.Ms > 0) { if (!msByResp.TryGetValue(r.ResponseId, out old)) { msByResp[r.ResponseId] = r.Ms; changed = true; } }
+            return changed;
         }
 
         // ---- records -------------------------------------------------------
+        // the session list is rescanned every tick, but each local_*.json is only re-read when its size or
+        // write time changed
         SessionRec FindActiveSession()
         {
             SessionRec best = null;
@@ -900,9 +952,29 @@ namespace ClaudeStats
                 string[] files = Directory.GetFiles(sessionsRoot, "local_*.json", SearchOption.AllDirectories);
                 foreach (string f in files)
                 {
-                    SessionRec r = ReadRec(f);
+                    SessionRec r = null;
+                    try
+                    {
+                        FileInfo fi = new FileInfo(f);
+                        RecCacheEntry ce;
+                        if (recCache.TryGetValue(f, out ce) && ce.WriteUtc == fi.LastWriteTimeUtc && ce.Length == fi.Length) r = ce.Rec;
+                        else
+                        {
+                            r = ReadRec(f);
+                            ce = new RecCacheEntry(); ce.WriteUtc = fi.LastWriteTimeUtc; ce.Length = fi.Length; ce.Rec = r;
+                            recCache[f] = ce;
+                        }
+                    }
+                    catch (Exception) { }
                     if (r == null || r.Archived || string.IsNullOrEmpty(r.CliSid)) continue;
                     if (best == null || r.LastFocusedAt > best.LastFocusedAt) best = r;
+                }
+                if (recCache.Count > 400)
+                {
+                    var alive = new HashSet<string>(files);
+                    var stale = new List<string>();
+                    foreach (string k in recCache.Keys) if (!alive.Contains(k)) stale.Add(k);
+                    foreach (string k in stale) recCache.Remove(k);
                 }
             }
             catch (Exception) { }
@@ -1145,7 +1217,7 @@ namespace ClaudeStats
             {
                 Turn t = turns[idx];
                 var ts = new TurnSnap();
-                ts.Index = idx + 1; ts.Start = t.start; ts.Prompt = t.prompt;
+                ts.Index = idx + 1; ts.Start = t.start; ts.Prompt = t.prompt ?? "";
                 foreach (MsgInfo m in t.msgs)
                 {
                     ts.In += m.inTok; ts.CacheRead += m.cacheRead; ts.CacheWrite += m.cacheWrite; ts.Out += m.outTok; ts.Reqs++;
@@ -1178,7 +1250,7 @@ namespace ClaudeStats
                 snap.TotalIn += ts.In; snap.TotalCacheRead += ts.CacheRead; snap.TotalCacheWrite += ts.CacheWrite;
                 snap.TotalOut += ts.Out; snap.TotalCost += ts.Cost; snap.TotalReqs += ts.Reqs; snap.TotalDurationSec += ts.DurationSec; snap.TotalApiMs += ts.ApiMs;
             }
-            if (sidRows != null)
+            if (sidRows != null && activeRec != null && sidRowsFor == activeRec.CliSid)
                 foreach (RowInfo r in sidRows)
                     if (string.IsNullOrEmpty(r.ResponseId) || !matched.Contains(r.ResponseId)) snap.TotalCost += r.Cost;
 
@@ -1193,7 +1265,7 @@ namespace ClaudeStats
             {
                 TurnSnap ts = snap.Turns[k];
                 sb.Append('|').Append(ts.Reqs).Append(',').Append((long)Math.Round(ts.Cost * 1e6)).Append(',').Append((long)Math.Round(ts.TotalTok))
-                  .Append(',').Append(ts.In).Append(',').Append(ts.Out).Append(',').Append(ts.Running ? 1 : 0).Append(',').Append(ts.Prompt.Length).Append(',').Append(ts.Index == snap.Turns.Count ? 1 : 0);
+                  .Append(',').Append(ts.In).Append(',').Append(ts.Out).Append(',').Append(ts.Running ? 1 : 0).Append(',').Append(ts.Prompt != null ? ts.Prompt.Length : 0).Append(',').Append(ts.Index == snap.Turns.Count ? 1 : 0);
             }
             if (gBalances != null) foreach (QuotaItem b in gBalances) sb.Append('|').Append(b.Name).Append('=').Append(b.Text);
             if (gPlans != null) foreach (PlanQuota p in gPlans) sb.Append('|').Append(p.Name).Append(':').Append(p.FullLine);
@@ -1650,15 +1722,16 @@ namespace ClaudeStats
             using (var sr = new StreamReader(s, Encoding.UTF8))
                 return sr.ReadToEnd();
         }
-        void FetchQuotas()
+        // returns true when the quota / balance text shown in the bar or panel changed
+        bool FetchQuotas()
         {
             try
             {
                 string txt = HttpGet(BaseUrl + "/v1/magpie/quotas", 2500);
                 Dictionary<string, object> d = JsonParser.D(JsonParser.Parse(txt));
-                if (d == null) return;
+                if (d == null) return false;
                 List<object> data = JsonParser.A(Get(d, "data"));
-                if (data == null) return;
+                if (data == null) return false;
                 var bals = new List<QuotaItem>(); var plans = new List<PlanQuota>();
                 DateTime nowLocal = DateTime.Now;
                 foreach (object it in data)
@@ -1722,37 +1795,253 @@ namespace ClaudeStats
                         plans.Add(plan);
                     }
                 }
-                gBalances = bals; gPlans = plans;
+                var qsb = new StringBuilder();
+                foreach (QuotaItem b in bals) qsb.Append(b.Name).Append('=').Append(b.Text).Append('|');
+                foreach (PlanQuota p in plans) qsb.Append(p.Name).Append(':').Append(p.FullLine).Append(':').Append(p.Compact).Append(':').Append((int)Math.Round(p.BarRemaining)).Append('|');
+                string qsig = qsb.ToString();
+                if (qsig == lastQuotaSig) return false;
+                lock (netLock) { gBalances = bals; gPlans = plans; }
+                lastQuotaSig = qsig;
+                return true;
             }
-            catch (Exception) { }
+            catch (Exception) { return false; }
         }
-        List<RowInfo> FetchRows(string agent, string q, int maxRows)
+
+        // ---- network thread -------------------------------------------------
+        void NetLoop()
         {
-            var res = new List<RowInfo>(); int offset = 0;
-            while (res.Count < maxRows)
+            while (!stopped)
             {
-                string url = BaseUrl + "/v1/magpie/usage/requests?agent=" + Uri.EscapeDataString(agent) + "&limit=500&offset=" + offset;
-                if (!string.IsNullOrEmpty(q)) url += "&q=" + Uri.EscapeDataString(q);
-                string txt = HttpGet(url, 3000);
-                Dictionary<string, object> d = JsonParser.D(JsonParser.Parse(txt));
-                if (d == null) break;
-                List<object> rows = JsonParser.A(Get(d, "rows"));
-                if (rows == null || rows.Count == 0) break;
-                foreach (object ro in rows)
+                try { NetTick(); } catch (Exception) { }
+                try { netWake.WaitOne(120); } catch (Exception) { Thread.Sleep(300); }
+            }
+        }
+        void SignalNetChanged()
+        {
+            try { wake.Set(); } catch (Exception) { }
+        }
+        void NetTick()
+        {
+            DateTime now = DateTime.UtcNow;
+            // 1) quotas / balance (every 4s)
+            if ((now - lastQuotaFetch).TotalSeconds >= 4)
+            {
+                lastQuotaFetch = now;
+                try { if (FetchQuotas()) SignalNetChanged(); } catch (Exception) { }
+            }
+            string app = pubApp;
+            // 2) Claude Desktop usage rows
+            if (app != "codex")
+            {
+                if ((now - lastGlobalFetch).TotalSeconds >= 90)
                 {
-                    Dictionary<string, object> rd = JsonParser.D(ro);
-                    if (rd == null) continue;
-                    var r = new RowInfo();
-                    r.ResponseId = JsonParser.S(rd, "response_id");
-                    r.Session = JsonParser.S(rd, "session");
-                    r.Kind = JsonParser.S(rd, "kind");
-                    r.Cost = JsonParser.N(rd, "cost");
-                    r.Ms = JsonParser.N(rd, "ms");
-                    res.Add(r);
+                    lastGlobalFetch = now;
+                    try
+                    {
+                        double tot;
+                        List<RowInfo> rows = FetchRowsPage("claude-desktop", null, 100, 0, out tot);
+                        bool any = false;
+                        lock (netLock) { foreach (RowInfo r in rows) if (Remember(r)) any = true; }
+                        if (any) SignalNetChanged();
+                    }
+                    catch (Exception) { }
                 }
-                double total = JsonParser.N(d, "total");
-                offset += rows.Count;
-                if (offset >= total) break;
+                string sid = pubClaudeSid ?? "";
+                if (sid.Length > 0)
+                {
+                    if (sid != netClaudeSid)
+                    {
+                        netClaudeSid = sid; netClaudeLoaded = false;
+                        netClaudeRows = new List<RowInfo>(); netClaudeSeen.Clear();
+                        lastSidFetch = DateTime.MinValue;
+                    }
+                    bool full = !netClaudeLoaded;
+                    if (full || (now - lastSidFetch).TotalSeconds >= 4)
+                    {
+                        lastSidFetch = now;
+                        try { RefreshClaudeRows(sid, full); } catch (Exception) { }
+                    }
+                }
+            }
+            // 3) Codex Desktop usage rows (only while Codex is the app the widget is docked to)
+            if (app == "codex")
+            {
+                string sid = pubCodexSid ?? "";
+                if (sid.Length > 0)
+                {
+                    if (sid != netCodexSid)
+                    {
+                        netCodexSid = sid; netCodexLoaded = false; netCodexSeen.Clear();
+                        lastCodexFetch = DateTime.MinValue;
+                    }
+                    bool full = !netCodexLoaded;
+                    if (full || (now - lastCodexFetch).TotalSeconds >= 4)
+                    {
+                        lastCodexFetch = now;
+                        try { RefreshCodexRows(sid, full); } catch (Exception) { }
+                    }
+                }
+            }
+        }
+        static string RowKey(RowInfo r)
+        {
+            return r.RouteId.ToString("R", CultureInfo.InvariantCulture) + "|" + r.T + "|" + r.Provider + "|" + r.Host + "|" + r.Kind + "|" + r.ResponseId
+                + "|" + r.Cost.ToString("R", CultureInfo.InvariantCulture) + "|" + r.Ms.ToString("R", CultureInfo.InvariantCulture);
+        }
+        // full load: every row of the session (newest first pages, capped); refresh: only rows above the newest known
+        // row, so the 4-second poll stays tiny even for long sessions
+        void RefreshClaudeRows(string sid, bool full)
+        {
+            var added = new List<RowInfo>(); var keys = new HashSet<string>();
+            bool ok = true;
+            try
+            {
+                if (full)
+                {
+                    int offset = 0, pages = 0;
+                    while (added.Count < 2000 && pages++ < 8)
+                    {
+                        double tot;
+                        List<RowInfo> page = FetchRowsPage("claude-desktop", sid, 500, offset, out tot);
+                        if (page.Count == 0) break;
+                        foreach (RowInfo r in page) { string k = RowKey(r); if (keys.Add(k)) added.Add(r); }
+                        offset += page.Count;
+                        if (page.Count < 500 || offset >= tot) break;
+                    }
+                }
+                else
+                {
+                    int offset = 0, pages = 0; bool reachedKnown = false;
+                    while (pages++ < 20)
+                    {
+                        double tot;
+                        List<RowInfo> page = FetchRowsPage("claude-desktop", sid, 100, offset, out tot);
+                        if (page.Count == 0) break;
+                        foreach (RowInfo r in page)
+                        {
+                            string k = RowKey(r);
+                            if (netClaudeSeen.Contains(k)) { reachedKnown = true; break; }
+                            if (keys.Add(k)) added.Add(r);
+                        }
+                        if (reachedKnown) break;
+                        offset += page.Count;
+                        if (page.Count < 100 || offset >= tot) break;
+                    }
+                }
+            }
+            catch (Exception) { ok = false; }
+            if (full)
+            {
+                if (!ok) return;
+                netClaudeLoaded = true;
+                netClaudeRows = new List<RowInfo>(added);
+                netClaudeSeen.Clear();
+                foreach (RowInfo r in added) netClaudeSeen.Add(RowKey(r));
+                lock (netLock)
+                {
+                    foreach (RowInfo r in added) Remember(r);
+                    if (netClaudeSid == sid) { sidRowsFor = sid; sidRows = netClaudeRows; }
+                }
+                SignalNetChanged();
+                return;
+            }
+            if (added.Count > 0 && netClaudeSid == sid)
+            {
+                foreach (RowInfo r in added) netClaudeSeen.Add(RowKey(r));
+                var merged = new List<RowInfo>(added.Count + netClaudeRows.Count);
+                merged.AddRange(added); merged.AddRange(netClaudeRows);
+                netClaudeRows = merged;
+                lock (netLock)
+                {
+                    foreach (RowInfo r in added) Remember(r);
+                    if (netClaudeSid == sid) { sidRowsFor = sid; sidRows = netClaudeRows; }
+                }
+                SignalNetChanged();
+            }
+        }
+        void RefreshCodexRows(string sid, bool full)
+        {
+            var added = new List<RowInfo>(); var keys = new HashSet<string>();
+            bool ok = true;
+            try
+            {
+                if (full)
+                {
+                    int offset = 0, pages = 0;
+                    while (added.Count < 1000 && pages++ < 6)
+                    {
+                        double tot;
+                        List<RowInfo> page = FetchRowsPage("codex", sid, 500, offset, out tot);
+                        if (page.Count == 0) break;
+                        foreach (RowInfo r in page) { string k = RowKey(r); if (keys.Add(k)) added.Add(r); }
+                        offset += page.Count;
+                        if (page.Count < 500 || offset >= tot) break;
+                    }
+                }
+                else
+                {
+                    int offset = 0, pages = 0; bool reachedKnown = false;
+                    while (pages++ < 20)
+                    {
+                        double tot;
+                        List<RowInfo> page = FetchRowsPage("codex", sid, 100, offset, out tot);
+                        if (page.Count == 0) break;
+                        foreach (RowInfo r in page)
+                        {
+                            string k = RowKey(r);
+                            if (netCodexSeen.Contains(k)) { reachedKnown = true; break; }
+                            if (keys.Add(k)) added.Add(r);
+                        }
+                        if (reachedKnown) break;
+                        offset += page.Count;
+                        if (page.Count < 100 || offset >= tot) break;
+                    }
+                }
+            }
+            catch (Exception) { ok = false; }
+            if (full)
+            {
+                if (!ok) return;
+                netCodexLoaded = true;
+                netCodexSeen.Clear();
+                foreach (RowInfo r in added) netCodexSeen.Add(RowKey(r));
+            }
+            else if (added.Count > 0)
+            {
+                foreach (RowInfo r in added) netCodexSeen.Add(RowKey(r));
+            }
+            if (added.Count > 0)
+            {
+                lock (netLock) { foreach (RowInfo r in added) Remember(r); }
+                SignalNetChanged();
+            }
+        }
+        List<RowInfo> FetchRowsPage(string agent, string q, int limit, int offset, out double total)
+        {
+            var res = new List<RowInfo>(); total = 0;
+            string url = BaseUrl + "/v1/magpie/usage/requests?agent=" + Uri.EscapeDataString(agent) + "&limit=" + limit + "&offset=" + offset;
+            if (!string.IsNullOrEmpty(q)) url += "&q=" + Uri.EscapeDataString(q);
+            string txt = HttpGet(url, 3000);
+            Dictionary<string, object> d = JsonParser.D(JsonParser.Parse(txt));
+            if (d == null) return res;
+            List<object> rows = JsonParser.A(Get(d, "rows"));
+            if (rows == null) return res;
+            total = JsonParser.N(d, "total");
+            foreach (object ro in rows)
+            {
+                Dictionary<string, object> rd = JsonParser.D(ro);
+                if (rd == null) continue;
+                var r = new RowInfo();
+                r.ResponseId = JsonParser.S(rd, "response_id");
+                r.Session = JsonParser.S(rd, "session");
+                r.Kind = JsonParser.S(rd, "kind");
+                r.Provider = JsonParser.S(rd, "provider");
+                r.Host = JsonParser.S(rd, "host");
+                r.T = JsonParser.S(rd, "t");
+                r.RouteId = JsonParser.N(rd, "route_id");
+                r.Cost = JsonParser.N(rd, "cost");
+                r.Ms = JsonParser.N(rd, "ms");
+                res.Add(r);
             }
             return res;
         }
@@ -1860,9 +2149,9 @@ namespace ClaudeStats
         DispatcherTimer posTimer;
         WF.NotifyIcon tray;
         Drawing.Icon trayIconOwned;
-        WF.ToolStripMenuItem miHeader;
         WF.ToolStripMenuItem miWidgetToggle; bool widgetHidden = false;   // tray menu: 关闭/打开悬浮窗
         string trayTip = "";
+        string barSig = "";
 
         Window win; IntPtr hwnd = IntPtr.Zero, claudeHwnd = IntPtr.Zero;
         string activeApp = "claude";        // which app the widget is docked to: "claude" (Claude Desktop) or "codex" (ChatGPT app / Codex Desktop)
@@ -1879,6 +2168,7 @@ namespace ClaudeStats
 
         // UI elements
         Border barBorder, panel;
+        StackPanel rootBox;
         StackPanel barPanel, turnsPanel;
         ScrollViewer turnsScroll;
         TextBlock hdrTitle, hdrSid, balValue, balMeta, compText, secHint;
@@ -1898,17 +2188,27 @@ namespace ClaudeStats
         }
         public void Start()
         {
-            CreateTray();
+            if (DataEngine.Trace) DataEngine.TraceLog("start: ctor done");
             // Electron apps (ChatGPT / Codex Desktop) only publish their UI Automation tree while the Windows
             // "screen reader" flag is on: turn it on for the lifetime of the widget (restored on exit).
             try { srOrig = Native.GetScreenReader(); if (srOrig == 0) { Native.SetScreenReader(1); srChanged = true; } } catch (Exception) { }
+            if (DataEngine.Trace) DataEngine.TraceLog("start: screenreader done");
             engine = new DataEngine(sink);
             engine.Start();
+            if (DataEngine.Trace) DataEngine.TraceLog("start: engine started");
             posTimer = new DispatcherTimer(DispatcherPriority.Background);
-            posTimer.Interval = TimeSpan.FromMilliseconds(300);
+            posTimer.Interval = TimeSpan.FromMilliseconds(200);
             posTimer.Tick += delegate { OnPosTick(); };
             posTimer.Start();
+            // create + show the floating bar first; the tray icon is built right after the first frame so the
+            // startup path stays as short as possible
             OnPosTick();
+            if (DataEngine.Trace) DataEngine.TraceLog("start: first postick done");
+            app.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(delegate
+            {
+                if (tray == null) CreateTray();
+                if (DataEngine.Trace) DataEngine.TraceLog("start: tray done");
+            }));
         }
         void OnSnapshotFromEngine(Snapshot snap)
         {
@@ -1923,6 +2223,7 @@ namespace ClaudeStats
             if (s.DetailsVersion != lastDetailsVersion) UpdateDetails(s);
             else RefreshRows(s);
             UpdateChips(s);
+            Reposition(false);     // snap to the composer rect right away once UIA delivers it
         }
 
         // ---- tray (taskbar notification-area icon) ------------------------------
@@ -1976,8 +2277,6 @@ namespace ClaudeStats
             tray.Icon = BuildTrayIcon();
             tray.Text = "ClaudeStats · 余额与 Token 统计";
             var menu = new WF.ContextMenuStrip();
-            miHeader = new WF.ToolStripMenuItem("ClaudeStats");
-            miHeader.Enabled = false;
             miWidgetToggle = new WF.ToolStripMenuItem("关闭悬浮窗");
             miWidgetToggle.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { ToggleWidgetVisible(); })); };
             var miToggle = new WF.ToolStripMenuItem("展开 / 收起详情");
@@ -1986,8 +2285,6 @@ namespace ClaudeStats
             miCopy.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { CopySummary(); })); };
             var miExit = new WF.ToolStripMenuItem("退出 ClaudeStats");
             miExit.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { ExitApp(); })); };
-            menu.Items.Add(miHeader);
-            menu.Items.Add(new WF.ToolStripSeparator());
             menu.Items.Add(miWidgetToggle);
             menu.Items.Add(miToggle);
             menu.Items.Add(miCopy);
@@ -2017,6 +2314,7 @@ namespace ClaudeStats
             {
                 lastW = -1; chipsLastW = -1; chipsSig = "";
                 OnPosTick();
+                if (engine != null) engine.RequestRefresh();
             }
         }
         void UpdateTray(Snapshot s)
@@ -2032,22 +2330,18 @@ namespace ClaudeStats
             PlanQuota barPlan = PlanForBar(s);
             bool hasBal = s.Balances != null && s.Balances.Count > 0;
             string tip = hasBal ? "余额 " + bal : "";
-            string head = hasBal ? "余额 " + bal : "";
             if (barPlan != null)
             {
-                if (tip.Length > 0) { tip += " | "; head += "  ·  "; }
+                if (tip.Length > 0) tip += " | ";
                 tip += "套餐 " + barPlan.Compact;
-                head += "套餐 " + barPlan.Compact;
             }
-            if (tip.Length == 0) { tip = "余额 —"; head = "余额 —"; }
+            if (tip.Length == 0) { tip = "余额 —"; }
             if (s.HasSession)
             {
                 tip += " | 会话 " + Fmt.Tok(s.TotalTok) + " token·" + Fmt.Money(s.TotalCost);
-                head += "  ·  会话 " + Fmt.Tok(s.TotalTok) + " token · " + Fmt.Money(s.TotalCost);
                 if (s.Running && s.RunningTurn != null)
                 {
                     tip += " · 本轮 " + Fmt.Dur(s.RunningTurn.DurationSec);
-                    head += " · 本轮 " + Fmt.Dur(s.RunningTurn.DurationSec);
                 }
                 else if (s.Turns.Count > 0)
                 {
@@ -2061,11 +2355,6 @@ namespace ClaudeStats
             {
                 trayTip = tip;
                 try { tray.Text = tip; } catch (Exception) { }
-            }
-            if (miHeader != null)
-            {
-                if (head.Length > 56) head = head.Substring(0, 56) + "…";
-                miHeader.Text = head;
             }
         }
         void CopySummary()
@@ -2188,7 +2477,7 @@ namespace ClaudeStats
                 if (light != lastLight)
                 {
                     lastLight = light; Skin.Apply(light);
-                    if (win != null && lastSnap != null) { UpdateBar(lastSnap); lastDetailsVersion = -1; UpdateDetails(lastSnap); }
+                    if (win != null && lastSnap != null) { barSig = ""; UpdateBar(lastSnap); lastDetailsVersion = -1; UpdateDetails(lastSnap); }
                     chipsSig = "";
                     if (lastSnap != null) UpdateChips(lastSnap);
                 }
@@ -2223,14 +2512,21 @@ namespace ClaudeStats
             else if (want == "claude" && !ccOk) want = "codex";
             else if (want == "codex" && !cwOk) want = "claude";
             if (claudeHwnd == IntPtr.Zero) want = ccOk && !cwOk ? "claude" : (cwOk ? "codex" : want);
-            if (want != activeApp) { activeApp = want; lastW = -1; chipsSig = ""; }
+            bool appSwitched = want != activeApp;
+            if (appSwitched) { activeApp = want; lastW = -1; chipsSig = ""; }
             IntPtr c = activeApp == "codex" ? cw : cc;
+            bool attachedChanged = claudeHwnd != c;
             claudeHwnd = c;
-            if (engine != null) { engine.AppHwnd = c; engine.ActiveApp = activeApp; }
+            if (engine != null)
+            {
+                engine.AppHwnd = c; engine.ActiveApp = activeApp;
+                // the app just launched / focus moved between Claude and Codex: refresh the snapshot right away
+                if (appSwitched || attachedChanged) engine.RequestRefresh();
+            }
             if (win == null) CreateWindow();
             if (win == null) return;
             if (lastOwner != c) { lastOwner = c; Native.SetWindowLongPtr(hwnd, Native.GWLP_HWNDPARENT, c); lastW = -1; }
-            if (!win.IsVisible) { win.Show(); lastW = -1; }
+            if (!win.IsVisible) { win.Show(); lastW = -1; if (engine != null) engine.RequestRefresh(); }
             Reposition(false);
 
             // click-through overlay that carries the per-reply usage chips (Claude Desktop and Codex Desktop)
@@ -2260,6 +2556,7 @@ namespace ClaudeStats
 
         void CreateWindow()
         {
+            if (DataEngine.Trace) DataEngine.TraceLog("CreateWindow: begin");
             rows.Clear();
             var w = new Window();
             w.WindowStyle = WindowStyle.None;
@@ -2273,8 +2570,65 @@ namespace ClaudeStats
             w.Title = "ClaudeStats";
             w.Left = -20000; w.Top = -20000;
             w.Width = BAR_W; w.Height = BAR_H;
+            if (DataEngine.Trace) DataEngine.TraceLog("CreateWindow: window object");
 
-            // --- details panel (above the bar)
+            // --- the bar (the details panel above it is built lazily by EnsurePanel on the first expand,
+            //     so the floating bar appears as fast as possible at startup)
+            barBorder = new Border();
+            barBorder.CornerRadius = new CornerRadius(BAR_H / 2);
+            barBorder.BorderThickness = new Thickness(1);
+            barBorder.BorderBrush = Skin.BarBorder;
+            barBorder.Background = Skin.BarGrad;
+            barBorder.Height = BAR_H;
+            barBorder.Width = BAR_W;
+            barBorder.HorizontalAlignment = HorizontalAlignment.Left;
+            barBorder.ClipToBounds = true;
+            barBorder.Cursor = Cursors.Hand;
+            barBorder.MouseEnter += delegate { if (!expanded) barBorder.Background = Skin.BarGradHover; };
+            barBorder.MouseLeave += delegate { barBorder.Background = Skin.BarGrad; };
+            barBorder.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { ToggleExpand(); e.Handled = true; };
+
+            barPanel = new StackPanel();
+            barPanel.Orientation = Orientation.Horizontal;
+            barPanel.HorizontalAlignment = HorizontalAlignment.Center;
+            barPanel.VerticalAlignment = VerticalAlignment.Center;
+            var vb = new Viewbox();
+            vb.Stretch = Stretch.Uniform;
+            vb.StretchDirection = StretchDirection.DownOnly;
+            vb.HorizontalAlignment = HorizontalAlignment.Center;
+            vb.VerticalAlignment = VerticalAlignment.Center;
+            vb.Margin = new Thickness(13, 0, 13, 0);
+            vb.Child = barPanel;
+            barBorder.Child = vb;
+            if (DataEngine.Trace) DataEngine.TraceLog("CreateWindow: bar built");
+
+            rootBox = new StackPanel();
+            rootBox.Orientation = Orientation.Vertical;
+            rootBox.Children.Add(barBorder);
+
+            w.Content = rootBox;
+            win = w;
+            win.Closed += delegate { win = null; hwnd = IntPtr.Zero; rows.Clear(); panel = null; rootBox = null; };
+            if (DataEngine.Trace) DataEngine.TraceLog("CreateWindow: content ready");
+
+            win.Show();
+            if (DataEngine.Trace) DataEngine.TraceLog("CreateWindow: shown");
+            hwnd = new WindowInteropHelper(win).Handle;
+            long ex = Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
+            ex |= Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE;
+            Native.SetWindowLongPtr(hwnd, Native.GWL_EXSTYLE, new IntPtr(ex));
+            lastDetailsVersion = -1;
+            if (!expanded && Environment.GetEnvironmentVariable("CLAUDESTATS_EXPANDED") == "1") { expanded = true; win.Width = PANEL_W; win.Height = PANEL_H + GAP + BAR_H; lastW = -1; }
+            if (lastSnap != null) UpdateBar(lastSnap);
+            else UpdateBar(null);
+            if (expanded) { EnsurePanel(); panel.Visibility = Visibility.Visible; if (lastSnap != null) UpdateDetails(lastSnap); }
+        }
+
+        // details panel above the bar — built on demand the first time the bar is expanded
+        void EnsurePanel()
+        {
+            if (panel != null || rootBox == null) return;
+            if (DataEngine.Trace) DataEngine.TraceLog("EnsurePanel: begin");
             panel = new Border();
             panel.CornerRadius = new CornerRadius(14);
             panel.BorderThickness = new Thickness(1);
@@ -2366,53 +2720,9 @@ namespace ClaudeStats
             Grid.SetRow(turnsScroll, 5); g.Children.Add(turnsScroll);
 
             panel.Child = g;
-
-            // --- the bar
-            barBorder = new Border();
-            barBorder.CornerRadius = new CornerRadius(BAR_H / 2);
-            barBorder.BorderThickness = new Thickness(1);
-            barBorder.BorderBrush = Skin.BarBorder;
-            barBorder.Background = Skin.BarGrad;
-            barBorder.Height = BAR_H;
-            barBorder.Width = BAR_W;
-            barBorder.HorizontalAlignment = HorizontalAlignment.Left;
-            barBorder.ClipToBounds = true;
-            barBorder.Cursor = Cursors.Hand;
-            barBorder.MouseEnter += delegate { if (!expanded) barBorder.Background = Skin.BarGradHover; };
-            barBorder.MouseLeave += delegate { barBorder.Background = Skin.BarGrad; };
-            barBorder.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { ToggleExpand(); e.Handled = true; };
-
-            barPanel = new StackPanel();
-            barPanel.Orientation = Orientation.Horizontal;
-            barPanel.HorizontalAlignment = HorizontalAlignment.Center;
-            barPanel.VerticalAlignment = VerticalAlignment.Center;
-            var vb = new Viewbox();
-            vb.Stretch = Stretch.Uniform;
-            vb.StretchDirection = StretchDirection.DownOnly;
-            vb.HorizontalAlignment = HorizontalAlignment.Center;
-            vb.VerticalAlignment = VerticalAlignment.Center;
-            vb.Margin = new Thickness(13, 0, 13, 0);
-            vb.Child = barPanel;
-            barBorder.Child = vb;
-
-            var root = new StackPanel();
-            root.Orientation = Orientation.Vertical;
-            root.Children.Add(panel);
-            root.Children.Add(barBorder);
-
-            w.Content = root;
-            win = w;
-            win.Closed += delegate { win = null; hwnd = IntPtr.Zero; rows.Clear(); };
-
-            win.Show();
-            hwnd = new WindowInteropHelper(win).Handle;
-            long ex = Native.GetWindowLongPtr(hwnd, Native.GWL_EXSTYLE).ToInt64();
-            ex |= Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE;
-            Native.SetWindowLongPtr(hwnd, Native.GWL_EXSTYLE, new IntPtr(ex));
+            rootBox.Children.Insert(0, panel);
             lastDetailsVersion = -1;
-            if (!expanded && Environment.GetEnvironmentVariable("CLAUDESTATS_EXPANDED") == "1") { expanded = true; panel.Visibility = Visibility.Visible; win.Width = PANEL_W; win.Height = PANEL_H + GAP + BAR_H; lastW = -1; }
-            if (lastSnap != null) { UpdateBar(lastSnap); UpdateDetails(lastSnap); }
-            else UpdateBar(null);
+            if (DataEngine.Trace) DataEngine.TraceLog("EnsurePanel: done");
         }
 
         public void ToggleExpand()
@@ -2423,12 +2733,14 @@ namespace ClaudeStats
             expanded = !expanded;
             if (expanded)
             {
-                panel.Visibility = Visibility.Visible;
+                if (panel == null) EnsurePanel();
+                if (panel != null) panel.Visibility = Visibility.Visible;
                 win.Width = PANEL_W; win.Height = PANEL_H + GAP + BAR_H;
+                if (lastSnap != null && lastDetailsVersion != lastSnap.DetailsVersion) UpdateDetails(lastSnap);
             }
             else
             {
-                panel.Visibility = Visibility.Collapsed;
+                if (panel != null) panel.Visibility = Visibility.Collapsed;
                 win.Width = BAR_W; win.Height = BAR_H;
             }
             barBorder.Background = Skin.BarGrad;
@@ -2638,9 +2950,44 @@ namespace ClaudeStats
             foreach (PlanQuota p in s.Plans) if (string.Equals(p.Provider, "opencode-go", StringComparison.OrdinalIgnoreCase)) return p;
             return s.Plans[0];
         }
+        // what the bar currently shows; rebuilding the WPF elements is skipped when nothing changed
+        string BarSignature(Snapshot s)
+        {
+            var sb = new StringBuilder();
+            sb.Append(expanded ? '1' : '0');
+            bool hasSession = s != null && s.HasSession;
+            bool hasBal = s != null && s.Balances != null && s.Balances.Count > 0;
+            PlanQuota barPlan = PlanForBar(s);
+            sb.Append('|').Append(hasSession ? '1' : '0');
+            if (hasSession)
+            {
+                if (s.Running && s.RunningTurn != null)
+                {
+                    TurnSnap t = s.RunningTurn;
+                    sb.Append("|R,").Append(Fmt.Tok(t.TotalTok)).Append(',').Append(Fmt.Dur(t.DurationSec)).Append(',').Append(Fmt.SpeedTok(t.Out, t.ApiMs, t.DurationSec, true));
+                }
+                else if (s.Turns.Count > 0)
+                {
+                    TurnSnap lt = s.Turns[s.Turns.Count - 1];
+                    sb.Append("|L,").Append(Fmt.Tok(lt.TotalTok)).Append(',').Append(Fmt.Dur(lt.DurationSec)).Append(',').Append(Fmt.SpeedTok(lt.Out, lt.ApiMs, lt.DurationSec, false));
+                }
+                else sb.Append("|N");
+                sb.Append("|S,").Append(Fmt.Tok(s.TotalTok)).Append(',').Append(Fmt.Money(s.TotalCost));
+            }
+            if (hasBal)
+            {
+                sb.Append("|B,");
+                foreach (QuotaItem b in s.Balances) sb.Append(Fmt.MoneyLabel(b.Text)).Append('/');
+            }
+            if (barPlan != null) sb.Append("|P,").Append(barPlan.Name).Append(',').Append(barPlan.Compact).Append(',').Append((int)Math.Round(barPlan.BarRemaining));
+            return sb.ToString();
+        }
         void UpdateBar(Snapshot s)
         {
             if (barPanel == null) return;
+            string sig = BarSignature(s);
+            if (sig == barSig) return;
+            barSig = sig;
             barPanel.Children.Clear();
             bool hasSession = s != null && s.HasSession;
             bool hasBal = s != null && s.Balances != null && s.Balances.Count > 0;
@@ -2954,10 +3301,16 @@ namespace ClaudeStats
         }
         class TurnRowUi
         {
-            public int Index; public TextBlock Dur, Right, Metrics; public Border Pill, Item;
+            public int Index; public TextBlock Dur, Right, Metrics; public Border Pill, Item; public string Sig = "";
         }
         void ApplyRow(TurnRowUi ru, TurnSnap ts)
         {
+            // skip rebuilding the inline runs when nothing shown on this row changed
+            string sig = (ts.Running ? "1" : "0") + "|" + Fmt.Dur(ts.DurationSec) + "|" + Fmt.Tok(ts.TotalTok) + "|" + Fmt.Money(ts.Cost) + "|"
+                + Fmt.SpeedTok(ts.Out, ts.ApiMs, ts.DurationSec, ts.Running) + "|" + Fmt.Tok(ts.In) + "|" + Fmt.Tok(ts.CacheRead) + "|" + Fmt.Tok(ts.CacheWrite)
+                + "|" + Fmt.Tok(ts.Out) + "|" + ts.Reqs + "|" + (ts.ApiMs > 0 ? Fmt.Dur(ts.ApiMs / 1000.0) : "");
+            if (sig == ru.Sig) return;
+            ru.Sig = sig;
             if (ru.Pill != null)
             {
                 ru.Pill.Background = ts.Running ? Skin.BalanceBg : Skin.BarBg;
@@ -2998,9 +3351,11 @@ namespace ClaudeStats
         const string MutexName = "Local\\ClaudeStatsWidget_v1";
         const string ShowEventName = "Local\\ClaudeStatsShow_v1";
 
+        public static readonly Stopwatch Clock = Stopwatch.StartNew();
         [STAThread]
         static void Main()
         {
+            if (DataEngine.Trace) DataEngine.TraceLog("main: entry");
             bool created;
             using (var mutex = new Mutex(true, MutexName, out created))
             {

@@ -8,7 +8,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-0078D4?logo=windows&logoColor=white)
 ![.NET](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4?logo=dotnet&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.5.0-22C55E)
+![Version](https://img.shields.io/badge/version-1.5.1-22C55E)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Dependencies](https://img.shields.io/badge/dependencies-仅%20Windows%20自带%20.NET%20%2B%20可选本地网关-64748B)
 
@@ -139,11 +139,10 @@
 
 - **悬停**：显示实时摘要，例如 `套餐 5小时 剩94% | 会话 1451.9万 token·0.139元 · 本轮 1分42秒`
 - **左键单击**：展开 / 收起详情面板（悬浮窗关闭时则重新打开悬浮窗）
-- **右键菜单**：
+- **右键菜单**（精简为 4 项，不再带顶部摘要标题行）：
 
   | 菜单项 | 作用 |
   |---|---|
-  | 实时摘要（灰色标题） | 余额 / 套餐 / 会话 / 本轮 |
   | **关闭悬浮窗 / 打开悬浮窗** | 隐藏或重新显示悬浮统计条、详情面板与回复小标签；托盘图标保留、提示照常更新 |
   | 展开 / 收起详情 | 切换详情面板 |
   | 复制统计摘要 | 把完整统计（含每轮明细）复制到剪贴板，方便贴到聊天或文档 |
@@ -159,7 +158,7 @@
 
 - **停靠对象**：哪个应用在前台（Claude Desktop 或 Codex Desktop）就贴到哪个的输入框上方；两者都没聚焦（例如点了其他程序、托盘、桌面）时保持停靠在最近一次的应用上
 - **纵向跟随**：输入框随输入内容变高时，统计条自动上移（输入框顶部向上扩展）
-- **窗口移动 / 缩放 / 分屏**：约 1 秒内自动重新对齐（UI Automation 每秒刷新一次）
+- **窗口移动 / 缩放 / 分屏**：约 0.2–1 秒内自动重新对齐（位置轮询 200ms，UI Automation 定位约每秒刷新一次）；切换 Claude / Codex 或重新打开窗口时立即触发刷新
 - **Claude**：跟随侧边栏中当前选中的对话（最近聚焦的会话）
 - **Codex**：跟随当前打开的线程（读取窗口标题/文档标题与 `session_index.jsonl` 匹配）
 
@@ -252,7 +251,7 @@ flowchart LR
 
 ```
 ClaudeStats/
-├─ ClaudeStats.cs          主程序源码（C# 5，单文件，约 2700 行）
+├─ ClaudeStats.cs          主程序源码（C# 5，单文件，约 3300 行）
 ├─ AssemblyInfo.cs         版本信息与图标元数据
 ├─ app.manifest            清单（Per-Monitor V2 DPI 感知）
 ├─ ClaudeStats.exe.config  运行时配置
@@ -310,7 +309,7 @@ powershell -ExecutionPolicy Bypass -File build_dist.ps1
 <details>
 <summary><b>为什么有时统计条位置慢半拍？</b></summary>
 
-拖动/缩放窗口或切换分屏时，输入框坐标由 UI Automation 每秒刷新一次，统计条最多滞后约 1 秒自动对齐。启动最初的几秒内若读不到输入框，会先用居中估算位置兜底。
+拖动/缩放窗口或切换分屏时，位置轮询每 200ms 检查一次窗口/屏幕变化，输入框坐标由 UI Automation 约每秒刷新一次，统计条最多滞后约 1 秒自动对齐。启动最初的几秒内若读不到输入框，会先用居中估算位置兜底。v1.5.1 起数据刷新与网关请求分属两个后台线程：本地统计先送达界面，网关慢或超时不会卡住统计条的显示与定位；切换 Claude / Codex 或重新打开窗口时约 0.3–0.6 秒内切换显示。
 </details>
 
 <details>
@@ -366,6 +365,7 @@ Claude 会话目录默认按 `%LOCALAPPDATA%\Claude-3p\claude-code-sessions` 与
 
 | 版本 | 主要变化 |
 |---|---|
+| **v1.5.1** | **精简托盘菜单 + 启动与显示提速**：托盘右键菜单去掉顶部套餐摘要标题行，只保留 4 个可点项；数据引擎改为「界面线程 + 网络线程」双线程（本地数据先出、网关请求不再阻塞显示）；切换 Claude / Codex 或重开窗口立即刷新；网关用量改为增量拉取；详情面板首次展开时才构建、托盘图标空闲时创建；统计条与每轮卡片带签名缓存，数据没变不重绘布局 |
 | **v1.5.0** | **Codex Desktop 每段回复后的用量小标签**：按 `复制/更多操作` 操作栏 + final_answer 文本匹配（时间/顺序兜底），与 Claude 同样显示 tokens · 耗时 · 速度 · 金额 |
 | **v1.4.2** | 托盘右键菜单新增「关闭悬浮窗 / 打开悬浮窗」；隐藏时任意"显示"手势（托盘左键 / 桌面快捷方式）重新打开 |
 | **v1.4.1** | 修复 Codex 悬浮条左对齐偏移（识别外层透明光环，对齐内层可见输入卡片） |
