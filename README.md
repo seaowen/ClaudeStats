@@ -8,7 +8,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-0078D4?logo=windows&logoColor=white)
 ![.NET](https://img.shields.io/badge/.NET%20Framework-4.8-512BD4?logo=dotnet&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.4.2-22C55E)
+![Version](https://img.shields.io/badge/version-1.5.0-22C55E)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Dependencies](https://img.shields.io/badge/dependencies-仅%20Windows%20自带%20.NET%20%2B%20可选本地网关-64748B)
 
@@ -23,7 +23,7 @@
 **ClaudeStats** 是一个轻量的 Windows 桌面悬浮挂件（单个 `.exe`，不修改、不注入任何应用）。它会自动找到 **Claude Desktop** 或 **Codex Desktop（ChatGPT 桌面应用的 Codex 模式）** 的聊天输入框，把一条精致的统计条**贴在输入框正上方、左对齐**：
 
 - 正在生成时显示这一轮实时消耗：**token 数 · 已用时 · 生成速度**
-- 生成结束后显示**每段回复**下方的小标签：`▍128.4万 token · 1分42秒 · 84.2 token/秒 · 0.018元`（Claude Desktop）
+- 生成结束后显示**每段回复**下方的小标签：`▍128.4万 token · 1分42秒 · 84.2 token/秒 · 0.018元`（Claude Desktop 与 Codex Desktop 均已支持）
 - 点一下统计条展开**任务统计面板**：会话合计、套餐额度、每一轮的明细、token 构成占比一目了然
 - 任务栏托盘常驻 **¥** 图标：悬停看摘要，右键可开关悬浮窗、展开详情、复制统计摘要或退出
 
@@ -37,7 +37,7 @@
 |---|---|---|
 | 📊 | **实时悬浮统计条** | 贴靠 Claude Desktop / Codex Desktop 输入框正上方并左对齐；三段式信息：`本轮/末轮` → `会话` → `套餐/余额` |
 | ⚡ | **生成速度** | `输出 token ÷ 接口耗时`，单位 `token/秒`；生成中每秒走秒，空闲时显示末轮 |
-| 🧾 | **每段回复用量小标签** | Claude Desktop 每段已完成回复底部操作行右侧显示：tokens · 耗时 · 速度 · 金额（v1.3+） |
+| 🧾 | **每段回复用量小标签** | Claude Desktop 与 Codex Desktop 每段已完成回复底部操作行右侧显示：tokens · 耗时 · 速度 · 金额（v1.5.0 起 Codex 同样支持） |
 | 🗂 | **任务统计详情面板** | 点统计条展开：四磁贴（token 总量 / 输出 / 花费+请求数 / 用时+段数）、输入/缓存读/缓存写/输出明细、每轮卡片（时间、耗时、速度、金额、请求数、接口耗时、提问摘要、三色占比条） |
 | 🎟 | **套餐额度卡片** | 适配 OpenCode Go 等订阅套餐：5小时 / 7天 / 本月 三个窗口分行展示「剩余百分比 + 重置时间 + 进度条」，颜色随余量变化（>30% 绿 / ≤30% 橙 / ≤10% 红） |
 | 🤖 | **双应用自动停靠** | Claude Desktop（进程 `claude`）与 Codex Desktop（进程 `ChatGPT`）同时支持；在哪个应用里工作就贴着哪个的输入框，未聚焦时保持上一个；分屏 / 窄窗口同样跟随 |
@@ -73,13 +73,15 @@
 - **明细行**：输入 · 缓存读 · 缓存写 · 输出 · 更新时间
 - **每轮明细卡片**（最新在上）：`#序号` 徽标、开始时间、耗时胶囊（进行中为绿色并走秒）、右侧 `tokens · 金额`、第二行彩色指标（速度/输入/缓存读/输出/请求数/接口耗时）、提问摘要、底部 token 构成条（输入蓝 / 缓存读浅蓝灰 / 输出绿）
 
-### Claude Desktop 每段回复后的用量小标签
+### 每段回复后的用量小标签（Claude Desktop 与 Codex Desktop）
 
 ```
 ▍128.4万 token  ·  1分42秒  ·  84.2 token/秒  ·  0.018元
 ```
 
-显示在每条已完成回复的底部操作行右侧（与「复制 / 固定为章节」等按钮同一行）；进行中的轮次看统计条的「本轮」。
+- **Claude Desktop**：显示在每条已完成回复的底部操作行右侧（与「复制 / 固定为章节」等按钮同一行）
+- **Codex Desktop**：显示在每段最终回复底部「复制 / 更多操作 / HH:mm」操作行的右侧（与操作行同一水平线、右缘与消息列对齐）
+- 每个已完成轮次显示该轮的合计 tokens · 耗时 · 速度 · 金额；进行中的轮次看统计条的「本轮」，工具调用/过程性消息不显示
 
 ---
 
@@ -228,11 +230,21 @@ flowchart LR
 
 > **关于"屏幕阅读器"标志**：ChatGPT（Codex Desktop）默认不向系统暴露 UI Automation 树。ClaudeStats 启动时若 Windows 的「屏幕阅读器运行」标志（`SPI_GETSCREENREADER`）为 0，会临时将其置 1，仅用于读取当前线程标题与输入框位置；**退出程序时恢复原值**。Claude Desktop 不受影响。
 
-### 每段回复用量小标签（Claude Desktop）
+### 每段回复用量小标签
+
+**Claude Desktop**
 
 - 读取 Claude 窗口里每条消息的底部操作行（折叠按钮 `显示 Claude回复：<预览> 的消息操作` / 展开的 `消息操作` 工具栏 / `Claude 已回复` 行）
 - 用预览文字 / 该消息块内的文本与该轮最终回复的开头做匹配；匹配不到时按屏幕顺序与轮次顺序配对
-- 标签绘制在一个整窗大小的**鼠标穿透**透明覆盖层上，位于统计条与面板之下，不影响点击与选择文字；滚动后 ≤1 秒跟随；被虚拟化的旧消息滚回可见区后自动出现
+
+**Codex Desktop**
+
+- ChatGPT/Codex 的 UI Automation 树中每条消息都有操作栏：助手回复为 `复制` + `更多操作` + 时间 `HH:mm`，用户消息为 `复制消息` + `编辑消息`
+- 匹配到助手回复操作栏后，向前收集该回复的文本（以「上一个操作栏 / `用时 …` 徽标 / `ChatGPT 说：` 标记」为界），与该轮 rollout 中 `final_answer` 消息的开头做匹配
+- 兜底：若文本匹配不到，则用操作栏的时间 `HH:mm` 与 `final_answer` 时间戳比对（±1 分钟）；仍不行且屏幕上未匹配的回复数恰好等于未匹配轮次数时，按上下顺序配对
+- 每个 Codex 轮次标注的是**该轮合计**（tokens · 耗时 · 速度 · 金额），显示在该轮最终回复 `final_answer` 的操作行右侧；过程性 commentary 消息、工具调用、正在生成的回复不显示
+
+**共同机制**：标签绘制在一个整窗大小的**鼠标穿透**透明覆盖层上，位于统计条与面板之下，不影响点击与选择文字；滚动后 ≤1 秒跟随；被虚拟化的旧消息滚回可见区后自动出现。
 
 ---
 
@@ -308,9 +320,9 @@ powershell -ExecutionPolicy Bypass -File build_dist.ps1
 </details>
 
 <details>
-<summary><b>为什么 Codex 里每段回复下方没有用量小标签？</b></summary>
+<summary><b>为什么 Codex 里只有部分回复显示用量小标签？</b></summary>
 
-回复小标签依赖 Claude Desktop 消息底部操作行的 UI Automation 结构，目前仅 Claude Desktop 支持；Codex 已完整支持悬浮统计条、详情面板、每轮明细、套餐额度与托盘功能。
+Codex 的标签只挂在每个已完成轮次的**最终回复（final_answer）**操作行右侧，并且只对当前滚动在可见区域内的回复显示：过程性的 commentary 消息、工具调用、正在生成的回复不显示；滚出屏幕被虚拟化的旧回复不显示，滚回来约 1 秒内自动出现。
 </details>
 
 <details>
@@ -342,7 +354,7 @@ Claude 会话目录默认按 `%LOCALAPPDATA%\Claude-3p\claude-code-sessions` 与
 ## 🧱 已知限制
 
 - 仅支持 Windows（依赖 WPF 与 Windows UI Automation）
-- 每段回复小标签仅 Claude Desktop；Codex 暂无
+- 每段回复小标签只给"已完成轮次的最终回复"显示；Codex 中一段长任务里的多条过程性消息不会逐条显示（只在该轮最终回复处显示整轮合计）
 - Codex 的"当前线程"通过文档标题 + `session_index.jsonl` 匹配；若在应用里同时打开多个窗口/分屏且标题相同，可能需 1 秒左右修正
 - 金额为网关侧计费值（订阅套餐也按等价 API 价格估算），不代表实际账单
 - 悬浮窗显示/隐藏状态不持久化，下次启动默认显示
@@ -354,6 +366,7 @@ Claude 会话目录默认按 `%LOCALAPPDATA%\Claude-3p\claude-code-sessions` 与
 
 | 版本 | 主要变化 |
 |---|---|
+| **v1.5.0** | **Codex Desktop 每段回复后的用量小标签**：按 `复制/更多操作` 操作栏 + final_answer 文本匹配（时间/顺序兜底），与 Claude 同样显示 tokens · 耗时 · 速度 · 金额 |
 | **v1.4.2** | 托盘右键菜单新增「关闭悬浮窗 / 打开悬浮窗」；隐藏时任意"显示"手势（托盘左键 / 桌面快捷方式）重新打开 |
 | **v1.4.1** | 修复 Codex 悬浮条左对齐偏移（识别外层透明光环，对齐内层可见输入卡片） |
 | **v1.4.0** | 适配 **Codex Desktop**：双应用自动停靠、Codex 轮次/请求/金额/速度、线程跟随；Codex 额度卡片 |

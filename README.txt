@@ -19,6 +19,26 @@ v1.1.0（2026-12-26）：适配 OpenCode Go 套餐 + 各类订阅套餐的窗口
         aside 且无 display 的辅助窗口忽略；有 error/readError 的账号不显示
   · 版本号 1.0.0 → 1.1.0（exe/安装程序/发布包 ClaudeStats-1.1.0-win64.zip）
 
+v1.5.0（2026-12-27）：Codex Desktop 每段回复后也显示用量小标签
+----------------------------------------------------------------
+  · 与 Claude Desktop 一样，Codex 每个已完成轮次的最终回复下方（底部「复制 / 更多操作 / HH:mm」
+    操作行右侧）现在显示该轮的用量小标签：
+      ▍382.9万 token  ·  3分53秒  ·  61.3 token/秒  ·  0.024元
+  · 锚定方式（Windows UI Automation，随主窗口每秒刷新）：
+      a. 在 ChatGPT/Codex 窗口树中找助手回复操作栏：Button「复制」+ Button「更多操作」同一行，
+         取其矩形（仅处理当前可见区域内的回复；滚出屏幕被虚拟化的旧回复不显示，滚回后自动出现）
+      b. 收集该操作栏之前、被边界隔开的文本（边界 = 上一个操作栏 / 用户消息「复制消息」「编辑消息」
+         / 「用时 X分Y秒」徽标 / 「ChatGPT 说：」「你说：」标记）；消息在 UI 树里是扁平兄弟节点
+      c. 用这段文本的开头与该轮 rollout 中 phase=final_answer 的助手消息文本前缀匹配
+         （final_answer 从 response_item message role=assistant 解析，并用 passthrough.turn_id 归轮）
+      d. 兜底 1：文本匹配不到时用操作栏右侧的 HH:mm 时间与 final_answer 时间戳比较（±1 分钟）
+         兜底 2：屏幕上未匹配的回复数恰好等于未匹配的已完成轮次数时按上下顺序配对
+  · 标签内容与 Claude 相同：该轮合计 tokens · 耗时 · 速度 · 金额（BuildChip 复用）；
+    绘制在鼠标穿透覆盖层上，右缘与消息列右缘对齐、垂直居中于操作行
+  · 仅给已完成轮次的最终回复显示；过程性 commentary 消息、工具调用、正在生成的回复不显示；
+    进行中的轮次看统计条/面板的「本轮」
+  · 覆盖层窗口现在同时服务 Claude Desktop 与 Codex Desktop（停靠到哪个应用就归属哪个窗口）
+  · 版本号 1.4.2 → 1.5.0（ClaudeStats-1.5.0-win64.zip）
 v1.4.2（2026-12-27）：托盘右键菜单新增“关闭悬浮窗 / 打开悬浮窗”
 ---------------------------------------------------------------
   · 右键点击任务栏通知区域的 ¥ 图标，菜单顺序：
@@ -61,7 +81,7 @@ v1.4.0（2026-12-27）：适配 Codex Desktop（ChatGPT 桌面应用的 Codex �
       - 运行中判定：最后一轮未 task_complete、开始 < 4 小时且最近 3 分钟内有事件；进行中实时走秒
   · 界面差异：面板标题右侧显示 "Codex · <会话id前8位>"；无会话时提示改为 Codex 文案；
     其余（统计条三段、磁贴、每轮明细卡片、套餐额度卡片、托盘图标/提示/复制摘要）与 Claude 相同。
-  · Codex 的每段回复下方小标签（Claude 专有的 UI Automation 页脚匹配）暂未支持，仅显示悬浮条与面板。
+  · Codex 的每段回复下方小标签在 v1.5.0 已支持（见上方 v1.5.0 说明）。
   · 无障碍/定位：ChatGPT（Electron）默认不暴露 UI Automation 树，只有 Windows“屏幕阅读器运行”
     标志（SPI_GETSCREENREADER）为 1 时才暴露。ClaudeStats 启动时若该标志为 0 会临时置 1、
     退出时恢复原值——用于读取 Codex 当前线程标题与输入框位置（与 Claude 同样的左对齐停靠逻辑）。
@@ -194,19 +214,19 @@ lastFocusedAt 最大的非归档会话；在 Claude 侧边栏切换对话时自�
   · 开机自启：已设置，%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ClaudeStats.lnk
   · 环境变量 CLAUDESTATS_EXPANDED=1 启动时默认展开（调试用）。
 
-文件与打包（v1.4.2 · 绿色包）
+文件与打包（v1.5.0 · 绿色包）
 -----------------------------
   源码与构建（本目录）：
     ClaudeStats.cs           主程序源码（C# 5）
-    AssemblyInfo.cs          版本信息（Product/Title/Version 1.4.2.0）
+    AssemblyInfo.cs          版本信息（Product/Title/Version 1.5.0.0）
     app.manifest             清单（DPI 感知，Per-Monitor DPI）
     claude-stats.ico         应用图标（16/32/48/64/256）
     ClaudeStats.exe.config   运行时配置
     build.ps1                重新编译主程序：powershell -ExecutionPolicy Bypass -File build.ps1
-    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.4.2\ 与 zip
+    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.5.0\ 与 zip
     install.ps1 / install.cmd      安装脚本（纯文本 PowerShell）
     uninstall.ps1                  卸载脚本（纯文本 PowerShell，安装时复制到安装目录）
-  dist\ClaudeStats-1.4.2\ 与 dist\ClaudeStats-1.4.2-win64.zip 内含：
+  dist\ClaudeStats-1.5.0\ 与 dist\ClaudeStats-1.5.0-win64.zip 内含：
     ClaudeStats.exe / ClaudeStats.exe.config / claude-stats.ico / README.txt
     install.cmd / install.ps1 / uninstall.ps1
 

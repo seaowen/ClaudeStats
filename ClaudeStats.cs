@@ -310,6 +310,7 @@ namespace ClaudeStats
         public DateTime lastTs; public string lastStop;
         // Codex Desktop: task_started / task_complete + token_usage_record response ids
         public string turnId; public bool completed; public double durationMs;
+        public string replyText = ""; public DateTime replyTs = DateTime.MinValue;   // last final_answer message of the turn
     }
     class CodexState
     {
@@ -348,6 +349,7 @@ namespace ClaudeStats
         public double In, CacheRead, CacheWrite, Out, Cost, ApiMs; public int Reqs;
         public double DurationSec; public bool Running;
         public string FinalText = "";
+        public DateTime EndUtc;   // Codex: timestamp of the turn's final_answer message (UTC), used for footer-time fallback
         public double TotalTok { get { return In + CacheRead + CacheWrite + Out; } }
     }
     class QuotaItem
@@ -506,6 +508,7 @@ namespace ClaudeStats
             {
                 TickCodex(now, docTitle);
                 snap = BuildCodexSnapshot(now);
+                snap.Chips = QueryCodexChips(snap);
             }
             else
             {
@@ -818,6 +821,21 @@ namespace ClaudeStats
                         if (string.IsNullOrEmpty(lt.prompt) && !lt.completed) lt.prompt = prompt;
                     }
                 }
+                else if (ptype == "message" && JsonParser.S(pl, "role") == "assistant" && JsonParser.S(pl, "phase") == "final_answer")
+                {
+                    // final answer of a turn: its text identifies the reply's action footer in the app window
+                    string text = CodexItemText(Get(pl, "content"));
+                    if (text.Length > 0)
+                    {
+                        string turnId = "";
+                        Dictionary<string, object> pt = JsonParser.D(Get(pl, "internal_chat_message_metadata_passthrough"));
+                        if (pt != null) turnId = JsonParser.S(pt, "turn_id");
+                        Turn turn = CodexFindTurn(st, turnId);
+                        if (turn == null) turn = CodexEnsureTurn(st, turnId, t);
+                        turn.replyText = text;
+                        if (t != DateTime.MinValue) turn.replyTs = t;
+                    }
+                }
             }
         }
         Snapshot BuildCodexSnapshot(DateTime nowUtc)
@@ -842,6 +860,7 @@ namespace ClaudeStats
                 Turn t = turns[idx];
                 var ts = new TurnSnap();
                 ts.Index = idx + 1; ts.Start = t.start; ts.Prompt = t.prompt;
+                ts.FinalText = t.replyText ?? ""; ts.EndUtc = t.replyTs;
                 foreach (MsgInfo m in t.msgs)
                 {
                     ts.In += m.inTok; ts.CacheRead += m.cacheRead; ts.CacheWrite += m.cacheWrite; ts.Out += m.outTok; ts.Reqs++;
@@ -1451,6 +1470,175 @@ namespace ClaudeStats
             catch (Exception) { return false; }
         }
 
+        // ---- Codex Desktop per-reply chips ------------------------------------------
+        // ChatGPT/Codex publishes each message's action bar in its UI Automation tree:
+        //   assistant reply: Button '复制' + Button '更多操作' + Text 'HH:mm'
+        //   user message:    Text 'HH:mm' + Button '复制消息' + Button '编辑消息'
+        // Messages are flat siblings under the conversation group, so the text of a reply is the run of text
+        // elements right before its footer (bounded by the previous footer, a '用时 …' badge or a 'ChatGPT 说：' marker).
+        // We match that text against each completed turn's final_answer message (from the rollout file); if that
+        // fails we fall back to the footer's HH:mm label vs the reply timestamp, then to in-order pairing.
+        List<ChipInfo> QueryCodexChips(Snapshot snap)
+        {
+            var result = new List<ChipInfo>();
+            IntPtr hwnd = AppHwnd;
+            if (hwnd == IntPtr.Zero || snap == null || snap.Turns.Count == 0) return result;
+            double scale = ScaleOf(hwnd);
+            var turns = new List<TurnSnap>();
+            foreach (TurnSnap ts in snap.Turns) if (!ts.Running && !string.IsNullOrEmpty(ts.FinalText)) turns.Add(ts);
+            if (turns.Count == 0) return result;
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(hwnd);
+                if (root == null) return result;
+                Rect wr = root.Current.BoundingRectangle;
+                bool haveWin = wr.Width > 100 && wr.Height > 100;
+                double winTop = wr.Top, winBottom = wr.Bottom, rightMax = 0;
+
+                AutomationElementCollection all = root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition);
+                int n = all.Count;
+                var kinds = new List<int>(n);     // 1=Text/ListItem, 2=Button, 0=ignored
+                var names = new List<string>(n);
+                var xs = new List<double>(n); var ys = new List<double>(n); var hs = new List<double>(n);
+                for (int i = 0; i < n; i++)
+                {
+                    string nm = ""; Rect r = new Rect(0, 0, 0, 0); int kind = 0;
+                    try
+                    {
+                        var c = all[i].Current;
+                        nm = c.Name ?? ""; r = c.BoundingRectangle;
+                        if (c.ControlType == ControlType.Text || c.ControlType == ControlType.ListItem) kind = 1;
+                        else if (c.ControlType == ControlType.Button) kind = 2;
+                    }
+                    catch (Exception) { nm = ""; }
+                    if (kind == 2 && nm.StartsWith("注释")) kind = 0;   // inline annotation badges are not reply text
+                    names.Add(nm); kinds.Add(kind); xs.Add(r.X); ys.Add(r.Y); hs.Add(r.Height);
+                    if (kind == 1 && r.Width >= 800 && (!haveWin || (r.Bottom > winTop && r.Top < winBottom)) && r.Right > rightMax) rightMax = r.Right;
+                }
+
+                // assistant footers: '复制' paired with '更多操作' on the same row, inside the visible conversation area
+                var footers = new List<int>();
+                var partner = new Dictionary<int, int>();
+                for (int i = 0; i < n; i++)
+                {
+                    if (kinds[i] != 2 || names[i] != "复制") continue;
+                    double cy = ys[i] + hs[i] / 2.0;
+                    for (int j = i + 1; j < n && j < i + 12; j++)
+                    {
+                        if (kinds[j] != 2 || names[j] != "更多操作") continue;
+                        double cy2 = ys[j] + hs[j] / 2.0;
+                        if (Math.Abs(cy2 - cy) > 8) continue;
+                        if (haveWin && (cy < winTop || cy > winBottom)) break;   // off-screen reply: skip
+                        footers.Add(i); partner[i] = j;
+                        break;
+                    }
+                }
+                if (footers.Count == 0) return result;
+
+                // boundaries: previous footers, user-message buttons, '用时 …' badges, speaker markers
+                var boundary = new bool[n];
+                foreach (int fi in footers) { boundary[fi] = true; int pj; if (partner.TryGetValue(fi, out pj)) boundary[pj] = true; }
+                for (int i = 0; i < n; i++)
+                {
+                    string nm = names[i];
+                    if (kinds[i] == 2)
+                    {
+                        if (nm == "复制消息" || nm == "编辑消息" || nm == "更多操作" || nm == "复制" || nm.StartsWith("用时 ")) boundary[i] = true;
+                    }
+                    else if (kinds[i] == 1)
+                    {
+                        if (nm == "ChatGPT 说：" || nm == "你说：" || nm == "ChatGPT 回复：") boundary[i] = true;
+                    }
+                }
+
+                var assignedTop = new List<double>();
+                var used = new bool[turns.Count];
+                // 1) match by final_answer reply text prefix
+                foreach (int fi in footers)
+                {
+                    var parts = new List<string>();
+                    int j = fi - 1;
+                    while (j >= 0 && !boundary[j])
+                    {
+                        if (kinds[j] != 0 && names[j].Length > 0) parts.Add(names[j]);
+                        j--;
+                    }
+                    parts.Reverse();
+                    string block = NormMatch(string.Join(" ", parts.ToArray()));
+                    if (block.Length < 6) continue;
+                    for (int k = 0; k < turns.Count; k++)
+                    {
+                        if (used[k]) continue;
+                        string tp = NormMatch(turns[k].FinalText);
+                        if (tp.Length < 6) continue;
+                        int cmpLen = Math.Min(14, Math.Min(block.Length, tp.Length));
+                        if (cmpLen < 6) continue;
+                        if (string.CompareOrdinal(block, 0, tp, 0, cmpLen) == 0)
+                        {
+                            used[k] = true;
+                            AddCxChip(result, turns[k], xs[fi], ys[fi], hs[fi], rightMax > 0 ? rightMax : xs[fi] + 740.0 * scale);
+                            assignedTop.Add(ys[fi]);
+                            break;
+                        }
+                    }
+                }
+                // 2) ready-to-pair list of still-unmatched footers (top to bottom) and turns (oldest to newest)
+                var leftFooters = new List<int>();
+                foreach (int fi in footers) if (!assignedTop.Contains(ys[fi])) leftFooters.Add(fi);
+                var leftTurns = new List<int>();
+                for (int k = 0; k < turns.Count; k++) if (!used[k]) leftTurns.Add(k);
+                // 2a) footer HH:mm label vs reply timestamp (tolerance 1 minute)
+                foreach (int fi in leftFooters)
+                {
+                    double cy = ys[fi] + hs[fi] / 2.0;
+                    string hhmm = "";
+                    for (int j = fi + 1; j < n && j < fi + 40; j++)
+                    {
+                        if (kinds[j] != 1) continue;
+                        if (!Regex.IsMatch(names[j], @"^\d{1,2}:\d{2}$")) continue;
+                        if (Math.Abs((ys[j] + hs[j] / 2.0) - cy) <= 10) { hhmm = names[j]; break; }
+                    }
+                    if (hhmm.Length == 0) continue;
+                    int hh, mm; string[] sp = hhmm.Split(':');
+                    if (sp.Length != 2 || !int.TryParse(sp[0], out hh) || !int.TryParse(sp[1], out mm)) continue;
+                    int matches = 0, mk = -1;
+                    for (int q = 0; q < leftTurns.Count; q++)
+                    {
+                        DateTime rt = turns[leftTurns[q]].EndUtc;
+                        if (rt == DateTime.MinValue) continue;
+                        DateTime loc = rt.ToLocalTime();
+                        int dm = Math.Abs((loc.Hour * 60 + loc.Minute) - (hh * 60 + mm));
+                        if (dm <= 1 || dm >= 1439) { matches++; mk = q; }
+                    }
+                    if (matches == 1)
+                    {
+                        AddCxChip(result, turns[leftTurns[mk]], xs[fi], ys[fi], hs[fi], rightMax > 0 ? rightMax : xs[fi] + 740.0 * scale);
+                        assignedTop.Add(ys[fi]);
+                        leftTurns.RemoveAt(mk);
+                    }
+                }
+                // 2b) remaining: if the number of unmatched on-screen footers equals the unmatched turns, pair by order
+                leftFooters.Clear();
+                foreach (int fi in footers) if (!assignedTop.Contains(ys[fi])) leftFooters.Add(fi);
+                if (leftFooters.Count > 0 && leftFooters.Count == leftTurns.Count)
+                {
+                    for (int q = 0; q < leftFooters.Count; q++)
+                    {
+                        int fi = leftFooters[q];
+                        AddCxChip(result, turns[leftTurns[q]], xs[fi], ys[fi], hs[fi], rightMax > 0 ? rightMax : xs[fi] + 740.0 * scale);
+                    }
+                }
+            }
+            catch (Exception) { }
+            return result;
+        }
+        static void AddCxChip(List<ChipInfo> list, TurnSnap ts, double left, double top, double h, double right)
+        {
+            var chip = new ChipInfo();
+            chip.Turn = ts.Index; chip.RowLeft = left; chip.RowTop = top; chip.RowRight = right; chip.RowH = h;
+            list.Add(chip);
+        }
+
         // ---- HTTP to magpie -------------------------------------------------
         static string HttpGet(string url, int timeoutMs)
         {
@@ -2045,24 +2233,20 @@ namespace ClaudeStats
             if (!win.IsVisible) { win.Show(); lastW = -1; }
             Reposition(false);
 
-            // click-through overlay that carries the per-reply usage chips (Claude Desktop only for now)
-            if (activeApp == "claude")
+            // click-through overlay that carries the per-reply usage chips (Claude Desktop and Codex Desktop)
+            if (chipsWin == null) CreateChipsWindow();
+            if (chipsWin != null && chipsHwnd != IntPtr.Zero)
             {
-                if (chipsWin == null) CreateChipsWindow();
-                if (chipsWin != null && chipsHwnd != IntPtr.Zero)
+                if (chipsOwner != c)
                 {
-                    if (chipsOwner != c)
-                    {
-                        chipsOwner = c;
-                        Native.SetWindowLongPtr(chipsHwnd, Native.GWLP_HWNDPARENT, c);
-                        chipsLastW = -1;
-                        OrderChipsBelowBar();
-                    }
-                    if (!chipsWin.IsVisible) { chipsWin.Show(); chipsLastW = -1; OrderChipsBelowBar(); }
-                    RepositionChips(c);
+                    chipsOwner = c;
+                    Native.SetWindowLongPtr(chipsHwnd, Native.GWLP_HWNDPARENT, c);
+                    chipsLastW = -1;
+                    OrderChipsBelowBar();
                 }
+                if (!chipsWin.IsVisible) { chipsWin.Show(); chipsLastW = -1; OrderChipsBelowBar(); }
+                RepositionChips(c);
             }
-            else if (chipsWin != null && chipsWin.IsVisible) chipsWin.Hide();
         }
 
         TextBlock T(string text, double size, Brush fg)
@@ -2366,12 +2550,7 @@ namespace ClaudeStats
         void UpdateChips(Snapshot s)
         {
             if (chipsWin == null || chipsLayer == null || claudeHwnd == IntPtr.Zero) return;
-            if (s == null || activeApp != "claude" || s.App == "codex")
-            {
-                if (chipsLayer.Children.Count > 0) chipsLayer.Children.Clear();
-                chipsSig = "";
-                return;
-            }
+            if (s == null) return;
             var sb = new StringBuilder();
             sb.Append(s.DetailsVersion);
             foreach (ChipInfo ci in s.Chips) sb.Append('|').Append(ci.Turn).Append(',').Append((long)Math.Round(ci.RowTop)).Append(',').Append((long)Math.Round(ci.RowRight)).Append(',').Append((long)Math.Round(ci.RowH));
