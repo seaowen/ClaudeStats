@@ -1,0 +1,13 @@
+# 构建产物
+/dist/
+/ClaudeStats.exe
+*.exe
+*.zip
+*.pdb
+
+# 临时文件
+*.log
+*.tmp
+*.bak
+Thumbs.db
+.DS_Store
