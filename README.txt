@@ -1,5 +1,18 @@
-ClaudeStats —— Claude Desktop 余额 / 套餐 / Token / 速度 / 耗时统计挂件
+﻿ClaudeStats —— Claude Desktop 余额 / 套餐 / Token / 速度 / 耗时统计挂件
 ======================================================================
+v1.6.0（2026-12-29）：只在聊天页面显示（设置等界面自动隐藏）
+--------------------------------------------------------------------
+  · 悬浮统计条 / 详情面板 / 回复小标签现在只在「有聊天输入框的聊天页面」显示：
+      - 判据：UI Automation 在当前停靠的应用窗口里找到了聊天输入框（composer）
+      - Claude Desktop 的设置页、Codex/ChatGPT 的设置页、插件页等没有聊天输入框的界面，
+        统计条自动隐藏（以前会用估算位置继续显示在这些页面上）
+      - 回到聊天页面（切换会话、返回等）后统计条自动重新出现并左对齐到输入框
+  · 防闪烁：单次未找到输入框时 250ms 后立即复核一次；连续两次都没有才判定为非聊天页面并隐藏；
+    非聊天页面每 400ms 轻量轮询一次（仅查询 UI Automation，约 15–20ms），回到聊天页后快速恢复
+  · 隐藏期间数据照常更新（托盘提示、复制统计摘要不受影响）；悬浮窗的展开/收起状态保留
+  · 实测：Claude 设置页 / Codex 插件页 / Codex 设置页隐藏，聊天页（Claude、Codex 线程）显示，
+    从设置返回聊天页约 0.5 秒内恢复
+  · 版本号 1.5.1 → 1.6.0（ClaudeStats-1.6.0-win64.zip）
 v1.5.1（2026-12-27）：精简托盘右键菜单 + 启动与显示提速
 --------------------------------------------------------------------
   · 托盘右键菜单去掉最上方的套餐/会话摘要文字行，精简为：
@@ -236,19 +249,19 @@ lastFocusedAt 最大的非归档会话；在 Claude 侧边栏切换对话时自�
   · 环境变量 CLAUDESTATS_TRACE=1 启动时把启动与刷新耗时写入
     %TEMP%\ClaudeStats-trace.log（排查性能问题用，平时无需设置）。
 
-文件与打包（v1.5.1 · 绿色包）
+文件与打包（v1.6.0 · 绿色包）
 -----------------------------
   源码与构建（本目录）：
     ClaudeStats.cs           主程序源码（C# 5）
-    AssemblyInfo.cs          版本信息（Product/Title/Version 1.5.1.0）
+    AssemblyInfo.cs          版本信息（Product/Title/Version 1.6.0.0）
     app.manifest             清单（DPI 感知，Per-Monitor DPI）
     claude-stats.ico         应用图标（16/32/48/64/256）
     ClaudeStats.exe.config   运行时配置
     build.ps1                重新编译主程序：powershell -ExecutionPolicy Bypass -File build.ps1
-    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.5.1\ 与 zip
+    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.6.0\ 与 zip
     install.ps1 / install.cmd      安装脚本（纯文本 PowerShell）
     uninstall.ps1                  卸载脚本（纯文本 PowerShell，安装时复制到安装目录）
-  dist\ClaudeStats-1.5.1\ 与 dist\ClaudeStats-1.5.1-win64.zip 内含：
+  dist\ClaudeStats-1.6.0\ 与 dist\ClaudeStats-1.6.0-win64.zip 内含：
     ClaudeStats.exe / ClaudeStats.exe.config / claude-stats.ico / README.txt
     install.cmd / install.ps1 / uninstall.ps1
 

@@ -383,6 +383,9 @@ namespace ClaudeStats
         public List<ChipInfo> Chips = new List<ChipInfo>();
         // geometry of the chat input box (composer) in Claude window physical pixels, from UI Automation
         public bool HasComposer; public int CompL, CompT, CompR, CompB;
+        // true while the docked app window shows a chat page (UI Automation found the composer);
+        // settings and other pages without a composer keep the floating bar / panel / chips hidden
+        public bool ChatPage;
         public DateTime UpdatedLocal; public long DetailsVersion;
         public double TotalTok { get { return TotalIn + TotalCacheRead + TotalCacheWrite + TotalOut; } }
     }
@@ -427,6 +430,8 @@ namespace ClaudeStats
         // last UI Automation results (reused by the fast snapshot so the bar can refresh before UIA answers)
         IntPtr uiHwnd = IntPtr.Zero; List<ChipInfo> lastChips = new List<ChipInfo>();
         bool hasLastComp; int lastCompL, lastCompT, lastCompR, lastCompB; string lastDocTitle = "";
+        // chat-page detection: composer found by the last UIA pass; consecutive misses before hiding
+        bool chatPage; int compMissStreak; int nextWaitMs = 1000;
         public static readonly bool Trace = Environment.GetEnvironmentVariable("CLAUDESTATS_TRACE") == "1";
         public static void TraceLog(string msg)
         {
@@ -475,7 +480,8 @@ namespace ClaudeStats
                 long t0 = Stopwatch.GetTimestamp();
                 try { DoTick(); } catch (Exception ex) { if (Trace) TraceLog("eng ex " + ex.ToString()); }
                 int elapsed = (int)((Stopwatch.GetTimestamp() - t0) * 1000L / Stopwatch.Frequency);
-                int wait = 1000 - elapsed;
+                int wait = nextWaitMs - elapsed;
+                nextWaitMs = 1000;
                 if (wait < 40) wait = 40;
                 try { wake.WaitOne(wait); } catch (Exception) { Thread.Sleep(200); }
             }
@@ -525,7 +531,8 @@ namespace ClaudeStats
             string app = ActiveApp;
             bool isCodex = app == "codex";
             IntPtr hwnd = AppHwnd;
-            if (hwnd != uiHwnd) { uiHwnd = hwnd; lastChips = new List<ChipInfo>(); hasLastComp = false; lastDocTitle = ""; }
+            bool hwndChanged = hwnd != uiHwnd;
+            if (hwndChanged) { uiHwnd = hwnd; lastChips = new List<ChipInfo>(); hasLastComp = false; lastDocTitle = ""; compMissStreak = 0; }
             if (isCodex)
             {
                 TickCodex(now, lastDocTitle);
@@ -534,14 +541,19 @@ namespace ClaudeStats
             pubApp = app;
 
             // 3. fast path: local data + cached gateway data -> delivered immediately, so the bar / panel never wait
-            //    for UI Automation or the magpie gateway
-            Snapshot quick = BuildCurrent(now, app);
-            if (hasLastComp)
+            //    for UI Automation or the magpie gateway. Skipped when the docked window just changed: the UIA
+            //    pass below resolves the new window's composer / chat-page state in this same tick.
+            if (!hwndChanged)
             {
-                quick.HasComposer = true; quick.CompL = lastCompL; quick.CompT = lastCompT; quick.CompR = lastCompR; quick.CompB = lastCompB;
+                Snapshot quick = BuildCurrent(now, app);
+                if (hasLastComp)
+                {
+                    quick.HasComposer = true; quick.CompL = lastCompL; quick.CompT = lastCompT; quick.CompR = lastCompR; quick.CompB = lastCompB;
+                }
+                quick.ChatPage = chatPage;
+                quick.Chips = chatPage ? lastChips : new List<ChipInfo>();
+                Deliver(quick);
             }
-            quick.Chips = lastChips;
-            Deliver(quick);
             long t1 = Stopwatch.GetTimestamp();
 
             // 4. UI Automation: composer rect (+ document title for Codex) and per-reply footer chips
@@ -557,6 +569,14 @@ namespace ClaudeStats
                     TickCodex(now, docTitle);
                     pubCodexSid = codex != null ? (codex.sid ?? "") : "";
                 }
+                // chat-page detection: the bar is shown only while a composer (chat input box) is present.
+                // A single miss is re-checked right away (250 ms) so window transitions do not flicker;
+                // two misses in a row mean the app left the chat page (e.g. Settings) -> hide the widget.
+                // While not on a chat page keep polling a bit faster (400 ms) so the bar returns quickly.
+                if (compOk) { chatPage = true; compMissStreak = 0; }
+                else if (chatPage && ++compMissStreak < 2) nextWaitMs = 250;
+                else { chatPage = false; nextWaitMs = 400; }
+
                 Snapshot snap = BuildCurrent(now, app);
                 if (compOk)
                 {
@@ -567,11 +587,12 @@ namespace ClaudeStats
                 {
                     snap.HasComposer = true; snap.CompL = lastCompL; snap.CompT = lastCompT; snap.CompR = lastCompR; snap.CompB = lastCompB;
                 }
-                snap.Chips = isCodex ? QueryCodexChips(snap) : QueryChips(snap);
+                snap.ChatPage = chatPage;
+                snap.Chips = chatPage ? (isCodex ? QueryCodexChips(snap) : QueryChips(snap)) : new List<ChipInfo>();
                 lastChips = snap.Chips;
                 long u2 = Stopwatch.GetTimestamp();
                 Deliver(snap);
-                if (Trace) TraceLog("tick app=" + app + " quick=" + Ms(t0, t1).ToString("0.0") + "ms composer=" + Ms(u0, u1).ToString("0") + "ms chips=" + Ms(u1, u2).ToString("0") + "ms compOk=" + compOk + " chips=" + snap.Chips.Count + " turns=" + snap.Turns.Count + " tok=" + (long)snap.TotalTok);
+                if (Trace) TraceLog("tick app=" + app + " quick=" + Ms(t0, t1).ToString("0.0") + "ms composer=" + Ms(u0, u1).ToString("0") + "ms chips=" + Ms(u1, u2).ToString("0") + "ms compOk=" + compOk + " chat=" + chatPage + " chips=" + snap.Chips.Count + " turns=" + snap.Turns.Count + " tok=" + (long)snap.TotalTok);
             }
             else if (Trace) TraceLog("tick app=" + app + " quick=" + Ms(t0, t1).ToString("0.0") + "ms (no window)");
         }
@@ -2150,6 +2171,7 @@ namespace ClaudeStats
         WF.NotifyIcon tray;
         Drawing.Icon trayIconOwned;
         WF.ToolStripMenuItem miWidgetToggle; bool widgetHidden = false;   // tray menu: 关闭/打开悬浮窗
+        bool appWindowOk;                   // the docked app window is on screen (not minimized / hidden)
         string trayTip = "";
         string barSig = "";
 
@@ -2223,7 +2245,30 @@ namespace ClaudeStats
             if (s.DetailsVersion != lastDetailsVersion) UpdateDetails(s);
             else RefreshRows(s);
             UpdateChips(s);
-            Reposition(false);     // snap to the composer rect right away once UIA delivers it
+            UpdateVisibility();    // show only on a chat page (composer present), hide on settings etc.
+            if (win.IsVisible) Reposition(false);     // snap to the composer rect right away once UIA delivers it
+        }
+
+        // The floating bar / panel / reply chips are shown only while the docked app window displays a chat
+        // page: the window must be available (not minimized) and UI Automation must have found its composer.
+        // Pages without a chat input box (Settings, etc.) keep the widget hidden.
+        bool WantShowFloating()
+        {
+            return !widgetHidden && appWindowOk && lastSnap != null && lastSnap.ChatPage;
+        }
+        void UpdateVisibility()
+        {
+            if (win == null) return;
+            if (WantShowFloating())
+            {
+                if (!win.IsVisible) { win.Show(); lastW = -1; if (engine != null) engine.RequestRefresh(); }
+                if (chipsWin != null && !chipsWin.IsVisible) { chipsWin.Show(); chipsLastW = -1; OrderChipsBelowBar(); }
+            }
+            else
+            {
+                if (win.IsVisible) win.Hide();
+                if (chipsWin != null && chipsWin.IsVisible) chipsWin.Hide();
+            }
         }
 
         // ---- tray (taskbar notification-area icon) ------------------------------
@@ -2305,6 +2350,7 @@ namespace ClaudeStats
             if (miWidgetToggle != null) miWidgetToggle.Text = widgetHidden ? "打开悬浮窗" : "关闭悬浮窗";
             if (widgetHidden)
             {
+                appWindowOk = false;
                 if (chipsWin != null && chipsWin.IsVisible) chipsWin.Hide();
                 if (win != null && win.IsVisible) win.Hide();
                 claudeHwnd = IntPtr.Zero;
@@ -2485,6 +2531,7 @@ namespace ClaudeStats
             // floating window switched off via the tray menu: keep the bar/panel/chips hidden (tray icon stays)
             if (widgetHidden)
             {
+                appWindowOk = false;
                 if (win != null && win.IsVisible) win.Hide();
                 if (chipsWin != null && chipsWin.IsVisible) chipsWin.Hide();
                 claudeHwnd = IntPtr.Zero;
@@ -2498,12 +2545,14 @@ namespace ClaudeStats
             bool cwOk = cw != IntPtr.Zero && Native.IsWindow(cw) && Native.IsWindowVisible(cw) && !Native.IsIconic(cw);
             if (!ccOk && !cwOk)
             {
+                appWindowOk = false;
                 if (win != null && win.IsVisible) win.Hide();
                 if (chipsWin != null && chipsWin.IsVisible) chipsWin.Hide();
                 claudeHwnd = IntPtr.Zero;
                 if (engine != null) { engine.AppHwnd = IntPtr.Zero; }
                 return;
             }
+            appWindowOk = true;
             // dock to the app that is in front; when neither is focused (our own widget, tray, other apps) keep the last one
             IntPtr fg = Native.GetForegroundWindow();
             string want = activeApp;
@@ -2526,23 +2575,19 @@ namespace ClaudeStats
             if (win == null) CreateWindow();
             if (win == null) return;
             if (lastOwner != c) { lastOwner = c; Native.SetWindowLongPtr(hwnd, Native.GWLP_HWNDPARENT, c); lastW = -1; }
-            if (!win.IsVisible) { win.Show(); lastW = -1; if (engine != null) engine.RequestRefresh(); }
-            Reposition(false);
 
             // click-through overlay that carries the per-reply usage chips (Claude Desktop and Codex Desktop)
             if (chipsWin == null) CreateChipsWindow();
-            if (chipsWin != null && chipsHwnd != IntPtr.Zero)
+            if (chipsWin != null && chipsHwnd != IntPtr.Zero && chipsOwner != c)
             {
-                if (chipsOwner != c)
-                {
-                    chipsOwner = c;
-                    Native.SetWindowLongPtr(chipsHwnd, Native.GWLP_HWNDPARENT, c);
-                    chipsLastW = -1;
-                    OrderChipsBelowBar();
-                }
-                if (!chipsWin.IsVisible) { chipsWin.Show(); chipsLastW = -1; OrderChipsBelowBar(); }
-                RepositionChips(c);
+                chipsOwner = c;
+                Native.SetWindowLongPtr(chipsHwnd, Native.GWLP_HWNDPARENT, c);
+                chipsLastW = -1;
             }
+            // show the bar + chips only on a chat page (the snapshot's ChatPage flag comes from the engine)
+            UpdateVisibility();
+            if (win.IsVisible) Reposition(false);
+            if (chipsWin != null && chipsWin.IsVisible) { OrderChipsBelowBar(); RepositionChips(c); }
         }
 
         TextBlock T(string text, double size, Brush fg)
