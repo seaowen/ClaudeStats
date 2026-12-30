@@ -2157,6 +2157,7 @@ namespace ClaudeStats
         // layout constants in DIPs (CSS-like px at 96 dpi, scaled by the Claude window's DPI)
         // v1.3.0 bar: wider, taller pill (680x30) with larger type; it never grows wider than the input box
         const double BAR_W = 680, BAR_H = 30, PANEL_W = 540, PANEL_H = 480, GAP = 6;
+        const double BAR_W_COLLAPSED = 152;      // compact pill after the collapse icon: only the token speed (+ restore icon)
         const double SIDEBAR_W = 288;
         // positioning: the bar floats just ABOVE the chat input box, left-aligned with it.
         const double BAR_ABOVE_GAP = 6;          // gap between the bar and the top edge of the input box (CSS px)
@@ -2182,6 +2183,7 @@ namespace ClaudeStats
         Canvas chipsLayer; string chipsSig = "";
         int chipsLastX, chipsLastY, chipsLastW, chipsLastH;
         bool expanded;
+        bool collapsed;                     // bar collapsed via its » icon: compact pill showing only the token speed
         Snapshot lastSnap;
         long lastDetailsVersion = -1;
         readonly List<TurnRowUi> rows = new List<TurnRowUi>();
@@ -2770,11 +2772,31 @@ namespace ClaudeStats
             if (DataEngine.Trace) DataEngine.TraceLog("EnsurePanel: done");
         }
 
+        // the » icon at the right end of the bar collapses it into a compact pill that shows only the token speed;
+        // the « icon on that pill (or a click anywhere on the pill) restores the full bar.
+        void SetCollapsed(bool value)
+        {
+            if (win == null || hwnd == IntPtr.Zero || collapsed == value) return;
+            collapsed = value;
+            if (collapsed && expanded)
+            {
+                expanded = false;
+                if (panel != null) panel.Visibility = Visibility.Collapsed;
+                win.Width = BAR_W; win.Height = BAR_H;
+            }
+            barBorder.Background = Skin.BarGrad;
+            barSig = "";
+            UpdateBar(lastSnap);
+            lastW = -1;
+            Reposition(true);
+        }
+
         public void ToggleExpand()
         {
             // floating window is switched off in the tray menu: any "show" gesture (tray left-click, desktop shortcut, 展开/收起详情) turns it back on
             if (widgetHidden) { ToggleWidgetVisible(); return; }
             if (win == null || hwnd == IntPtr.Zero) return;
+            if (collapsed) { SetCollapsed(false); return; }   // clicking the compact speed pill restores the full bar
             expanded = !expanded;
             if (expanded)
             {
@@ -2827,8 +2849,10 @@ namespace ClaudeStats
                 compT = (int)Math.Round(rc.Bottom - (fbGap + fbH) * scale);
             }
 
-            // the bar is 680 CSS wide but never wider than the input box; the panel keeps 540 (shrinks with the bar)
-            double barCss = Math.Max(240.0, Math.Min(BAR_W, compWcss));
+            // the bar is 680 CSS wide but never wider than the input box; the panel keeps 540 (shrinks with the bar);
+            // collapsed it shrinks to a compact pill (only the token speed), still left-aligned with the input box
+            double fullBarCss = Math.Max(240.0, Math.Min(BAR_W, compWcss));
+            double barCss = collapsed ? Math.Min(BAR_W_COLLAPSED, fullBarCss) : fullBarCss;
             double panelCss = Math.Min(PANEL_W, barCss);
             if (barBorder != null && Math.Abs(barBorder.Width - barCss) > 0.5) barBorder.Width = barCss;
             if (panel != null && Math.Abs(panel.Width - panelCss) > 0.5) panel.Width = panelCss;
@@ -2839,7 +2863,7 @@ namespace ClaudeStats
             int barTop = compT - (int)Math.Round(BAR_ABOVE_GAP * scale) - barH;
 
             int x, y, w, h;
-            if (!expanded) { x = barLeft; y = barTop; w = barW; h = barH; }
+            if (!expanded || collapsed) { x = barLeft; y = barTop; w = barW; h = barH; }
             else
             {
                 w = (int)Math.Round(Math.Max(barCss, panelCss) * scale);
@@ -2995,11 +3019,49 @@ namespace ClaudeStats
             foreach (PlanQuota p in s.Plans) if (string.Equals(p.Provider, "opencode-go", StringComparison.OrdinalIgnoreCase)) return p;
             return s.Plans[0];
         }
+        // token speed shown by the collapsed pill: live turn while generating, else the last turn
+        static string CollapsedSpeed(Snapshot s)
+        {
+            if (s == null || !s.HasSession) return "—";
+            if (s.Running && s.RunningTurn != null) return Fmt.SpeedTok(s.RunningTurn.Out, s.RunningTurn.ApiMs, s.RunningTurn.DurationSec, true);
+            if (s.Turns.Count > 0)
+            {
+                TurnSnap lt = s.Turns[s.Turns.Count - 1];
+                return Fmt.SpeedTok(lt.Out, lt.ApiMs, lt.DurationSec, false);   // same figure as the full bar's 末轮 speed
+            }
+            return "—";
+        }
+        // small round icon button at the end of the bar: » collapses the bar to the speed-only pill, « restores it
+        FrameworkElement BarIcon(bool restore)
+        {
+            var btn = new Border();
+            btn.Width = 20; btn.Height = 20; btn.CornerRadius = new CornerRadius(10);
+            btn.Background = Brushes.Transparent;
+            btn.VerticalAlignment = VerticalAlignment.Center;
+            btn.Cursor = Cursors.Hand;
+            var path = new Shapes.Path();
+            path.Data = Geometry.Parse(restore
+                ? "M 7.6,1.9 L 4.0,5.5 L 7.6,9.1 M 4.0,1.9 L 0.4,5.5 L 4.0,9.1"
+                : "M 1.2,1.9 L 4.8,5.5 L 1.2,9.1 M 4.8,1.9 L 8.4,5.5 L 4.8,9.1");
+            path.Stroke = Skin.Sub; path.StrokeThickness = 1.5;
+            path.StrokeStartLineCap = PenLineCap.Round; path.StrokeEndLineCap = PenLineCap.Round; path.StrokeLineJoin = PenLineJoin.Round;
+            path.HorizontalAlignment = HorizontalAlignment.Center; path.VerticalAlignment = VerticalAlignment.Center;
+            btn.Child = path;
+            btn.MouseEnter += delegate { btn.Background = Skin.Hover; };
+            btn.MouseLeave += delegate { btn.Background = Brushes.Transparent; };
+            btn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                SetCollapsed(!collapsed);
+                e.Handled = true;    // keep the click from reaching the bar's own expand/collapse-details handler
+            };
+            return btn;
+        }
         // what the bar currently shows; rebuilding the WPF elements is skipped when nothing changed
         string BarSignature(Snapshot s)
         {
             var sb = new StringBuilder();
-            sb.Append(expanded ? '1' : '0');
+            if (collapsed) return sb.Append("C|").Append(CollapsedSpeed(s)).ToString();
+            sb.Append('F').Append(expanded ? '1' : '0');
             bool hasSession = s != null && s.HasSession;
             bool hasBal = s != null && s.Balances != null && s.Balances.Count > 0;
             PlanQuota barPlan = PlanForBar(s);
@@ -3034,6 +3096,15 @@ namespace ClaudeStats
             if (sig == barSig) return;
             barSig = sig;
             barPanel.Children.Clear();
+            if (collapsed)
+            {
+                // collapsed pill: token speed only, plus the « icon that brings the full bar back
+                TextBlock sp = T(CollapsedSpeed(s), BAR_FONT, Skin.Blue);
+                sp.FontWeight = FontWeights.SemiBold; sp.Margin = new Thickness(0, 0, 4, 0);
+                barPanel.Children.Add(sp);
+                barPanel.Children.Add(BarIcon(true));
+                return;
+            }
             bool hasSession = s != null && s.HasSession;
             bool hasBal = s != null && s.Balances != null && s.Balances.Count > 0;
             PlanQuota barPlan = PlanForBar(s);
@@ -3122,6 +3193,11 @@ namespace ClaudeStats
             TextBlock caret = T(expanded ? "▴" : "▾", BAR_FONT_CARET, Skin.Muted);
             caret.Margin = new Thickness(10, 0, 0, 0);
             barPanel.Children.Add(caret);
+
+            // collapse icon » at the right end: shrinks the bar to the speed-only pill
+            FrameworkElement collapseBtn = BarIcon(false);
+            collapseBtn.Margin = new Thickness(-2, 0, 0, 0);
+            barPanel.Children.Add(collapseBtn);
         }
 
         // ---- details rendering ----------------------------------------------------
