@@ -48,6 +48,19 @@ namespace ClaudeStats
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int max);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out RECT r, int size);
+        // Visible window frame (DWMWA_EXTENDED_FRAME_BOUNDS): GetWindowRect includes the invisible DWM resize
+        // borders (10 px on the sides / bottom of Claude Desktop at 175% DPI), which would make anything
+        // "centered" against the raw rect sit visibly low. Falls back to GetWindowRect if DWM is unavailable.
+        public static bool GetVisibleRect(IntPtr hWnd, out RECT r)
+        {
+            try
+            {
+                if (DwmGetWindowAttribute(hWnd, 9, out r, Marshal.SizeOf(typeof(RECT))) == 0 && r.Right > r.Left && r.Bottom > r.Top) return true;
+            }
+            catch (Exception) { }
+            return GetWindowRect(hWnd, out r);
+        }
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int idx);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int idx, IntPtr val);
@@ -2880,7 +2893,7 @@ namespace ClaudeStats
         {
             if (win == null || hwnd == IntPtr.Zero || claudeHwnd == IntPtr.Zero) return;
             Native.RECT rc;
-            if (!Native.GetWindowRect(claudeHwnd, out rc)) return;
+            if (!Native.GetVisibleRect(claudeHwnd, out rc)) return;   // visible frame, not the invisible resize borders
             double scale = Native.GetDpiForWindow(claudeHwnd) / 96.0;
             if (scale < 0.5 || scale > 6) scale = 1.0;
 
@@ -2952,7 +2965,8 @@ namespace ClaudeStats
             if (barBelow)
             {
                 // vertically centered in the blank band between the bottom edge of the input box and the
-                // bottom of the app window (the footer row that holds 无文件夹 / 本地 ... model label)
+                // visible bottom edge of the app window (rc is the DWM frame, so the gap above and below
+                // the bar inside the footer row is equal)
                 int minTop = compB + (int)Math.Round(BAR_BELOW_GAP * scale);
                 int maxTop = rc.Bottom - (int)Math.Round(2 * scale) - barH;
                 int centered = compB + (rc.Bottom - compB - barH) / 2;

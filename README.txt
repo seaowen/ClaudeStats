@@ -1,5 +1,16 @@
 ClaudeStats —— Claude Desktop 余额 / 套餐 / Token / 速度 / 耗时统计挂件
 ======================================================================
+v1.8.4（2026-12-30）：修复下方模式在页脚空白处未真正垂直居中
+--------------------------------------------------------------------
+  · 原因：定位用的是 GetWindowRect 返回的窗口矩形，它包含 Windows 给窗口加的一圈
+    不可见缩放边框（本机 175% 缩放下底边多算 10 物理像素），按它算出的「居中」实际
+    偏下：输入框底边到统计条 18px，统计条到可见窗口底边只有 8px
+  · 修复：改用 DWM 的可见窗口边框（DWMWA_EXTENDED_FRAME_BOUNDS）作为页脚条带的
+    下边界，统计条现在在「输入框底边 → 窗口可见底边」之间上下等距居中
+  · 实测（Claude Desktop，175% 缩放）：输入框底边 y=1835、窗口可见底边 y=1905，
+    统计条 1849–1891（高 42px），上下各 14px 空白（修复前 1854–1896，上 19px / 下 9px）；
+    展开详情面板底边也随之上移到 1891，上方模式位置不变
+  · 版本号 1.8.3 → 1.8.4（ClaudeStats-1.8.4-win64.zip）
 v1.8.3（2026-12-30）：收缩后的速度胶囊按内容自适应宽度（去掉多余留白）
 --------------------------------------------------------------------
   · 点击 » 收缩后的胶囊不再固定 152px 宽，改为按「速度文字 + « 图标 + 两侧内边距」
@@ -326,19 +337,19 @@ lastFocusedAt 最大的非归档会话；在 Claude 侧边栏切换对话时自�
   · 环境变量 CLAUDESTATS_TRACE=1 启动时把启动与刷新耗时写入
     %TEMP%\ClaudeStats-trace.log（排查性能问题用，平时无需设置）。
 
-文件与打包（v1.8.3 · 绿色包）
+文件与打包（v1.8.4 · 绿色包）
 -----------------------------
   源码与构建（本目录）：
     ClaudeStats.cs           主程序源码（C# 5）
-    AssemblyInfo.cs          版本信息（Product/Title/Version 1.8.3.0）
+    AssemblyInfo.cs          版本信息（Product/Title/Version 1.8.4.0）
     app.manifest             清单（DPI 感知，Per-Monitor DPI）
     claude-stats.ico         应用图标（16/32/48/64/256）
     ClaudeStats.exe.config   运行时配置
     build.ps1                重新编译主程序：powershell -ExecutionPolicy Bypass -File build.ps1
-    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.8.3\ 与 zip
+    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.8.4\ 与 zip
     install.ps1 / install.cmd      安装脚本（纯文本 PowerShell）
     uninstall.ps1                  卸载脚本（纯文本 PowerShell，安装时复制到安装目录）
-  dist\ClaudeStats-1.8.3\ 与 dist\ClaudeStats-1.8.3-win64.zip 内含：
+  dist\ClaudeStats-1.8.4\ 与 dist\ClaudeStats-1.8.4-win64.zip 内含：
     ClaudeStats.exe / ClaudeStats.exe.config / claude-stats.ico / README.txt
     install.cmd / install.ps1 / uninstall.ps1
 
@@ -376,7 +387,7 @@ lastFocusedAt 最大的非归档会话；在 Claude 侧边栏切换对话时自�
   BAR_W_COLLAPSED = 152  收缩后速度胶囊的最大宽度（v1.7.0；v1.8.3 起按内容自适应，实际约 114–152）
   BAR_W_BELOW = 300 / BAR_H_BELOW = 24  下方模式统计条的最大宽度（实际按内容自适应）与高度（v1.8.2）
   BAR_BELOW_LEFT = 158   下方模式统计条距输入框左缘的水平偏移（放在「无文件夹 / 本地」之后、模型名之前）
-                         垂直位置 = 输入框底边到应用窗口底边条带的垂直居中（v1.8.2）
+                         垂直位置 = 输入框底边到应用窗口可见底边条带的垂直居中（v1.8.2；v1.8.4 起用 DWM 可见边框，上下等距）
   BAR_ABOVE_GAP = 6      统计条底边与输入框顶边的间距（统计条与输入框左对齐）
   BAR_BELOW_GAP = 6      下方模式统计条顶边与输入框底边的最小间距（垂直居中于页脚条带，v1.8.2）
   BAR_FONT = 12 / BAR_FONT_LABEL = 10.6 / BAR_FONT_PLAN = 11.4 / BAR_FONT_CARET = 9.5  字号（上方模式）
