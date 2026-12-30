@@ -4,7 +4,7 @@
 # so the package ships plain files + plain-text PowerShell scripts (install.ps1 / uninstall.ps1 / install.cmd).
 $ErrorActionPreference = 'Stop'
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ver = '1.8.0'
+$ver = '1.8.2'
 $dist = Join-Path $src "dist\ClaudeStats-$ver"
 $zip = Join-Path $src "dist\ClaudeStats-$ver-win64.zip"
 

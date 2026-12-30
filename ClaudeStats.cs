@@ -2157,7 +2157,12 @@ namespace ClaudeStats
         // layout constants in DIPs (CSS-like px at 96 dpi, scaled by the Claude window's DPI)
         // v1.3.0 bar: wider, taller pill (680x30) with larger type; it never grows wider than the input box
         const double BAR_W = 680, BAR_H = 30, PANEL_W = 540, PANEL_H = 480, GAP = 6;
-        const double BAR_W_BELOW = 484;          // narrower bar when docked below the input box: the plan segment is hidden there
+        const double BAR_W_BELOW = 300, BAR_H_BELOW = 24;   // compact bar when docked below the input box (current turn only, fits its content)
+        const double BAR_BELOW_LEFT = 158;       // below-dock x offset from the input box's left edge: clear of 无文件夹 / 本地 on the left and the model label on the right
+        const double BAR_FONT_BELOW = 11.0, BAR_FONT_LABEL_BELOW = 9.6, BAR_FONT_CARET_BELOW = 8.6;
+        const double BAR_PAD = 13, BAR_PAD_BELOW = 9;        // left/right inner padding of the bar
+        const double BAR_SEP_M = 11, BAR_SEP_M_BELOW = 7;    // spacing around the group separator
+        const double BAR_DOT_M = 5, BAR_DOT_M_BELOW = 4;     // spacing around the "·" dot and label gap
         const double BAR_W_COLLAPSED = 152;      // compact pill after the collapse icon: only the token speed (+ restore icon)
         const double SIDEBAR_W = 288;
         // positioning: by default the bar floats just ABOVE the chat input box, left-aligned with it;
@@ -2180,6 +2185,10 @@ namespace ClaudeStats
         bool appWindowOk;                   // the docked app window is on screen (not minimized / hidden)
         string trayTip = "";
         string barSig = "";
+        Viewbox barViewbox;                 // wraps barPanel (padding changes between above / below dock)
+        double belowFitCss;                 // content-hugging width of the compact below-dock bar (CSS px)
+        double barFontVal = BAR_FONT, barFontLbl = BAR_FONT_LABEL, barFontCaret = BAR_FONT_CARET;
+        double barSepM = BAR_SEP_M, barDotM = BAR_DOT_M;
 
         Window win; IntPtr hwnd = IntPtr.Zero, claudeHwnd = IntPtr.Zero;
         string activeApp = "claude";        // which app the widget is docked to: "claude" (Claude Desktop) or "codex" (ChatGPT app / Codex Desktop)
@@ -2333,7 +2342,7 @@ namespace ClaudeStats
             var menu = new WF.ContextMenuStrip();
             miWidgetToggle = new WF.ToolStripMenuItem("关闭悬浮窗");
             miWidgetToggle.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { ToggleWidgetVisible(); })); };
-            miBarPos = new WF.ToolStripMenuItem(barBelow ? "将悬浮条移回聊天框上方" : "将悬浮条移到聊天框下方");
+            miBarPos = new WF.ToolStripMenuItem(barBelow ? "悬浮条移回上方" : "悬浮条移到下方");
             miBarPos.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { ToggleBarPosition(); })); };
             var miToggle = new WF.ToolStripMenuItem("展开 / 收起详情");
             miToggle.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { ToggleExpand(); })); };
@@ -2407,7 +2416,7 @@ namespace ClaudeStats
         {
             barBelow = !barBelow;
             SaveBarBelow(barBelow);
-            if (miBarPos != null) miBarPos.Text = barBelow ? "将悬浮条移回聊天框上方" : "将悬浮条移到聊天框下方";
+            if (miBarPos != null) miBarPos.Text = barBelow ? "悬浮条移回上方" : "悬浮条移到下方";
             barSig = "";                     // rebuild the bar: the plan segment is hidden below / shown above
             UpdateBar(lastSnap);
             lastW = -1;
@@ -2692,8 +2701,9 @@ namespace ClaudeStats
             vb.StretchDirection = StretchDirection.DownOnly;
             vb.HorizontalAlignment = HorizontalAlignment.Center;
             vb.VerticalAlignment = VerticalAlignment.Center;
-            vb.Margin = new Thickness(13, 0, 13, 0);
+            vb.Margin = new Thickness(BAR_PAD, 0, BAR_PAD, 0);
             vb.Child = barPanel;
+            barViewbox = vb;
             barBorder.Child = vb;
             if (DataEngine.Trace) DataEngine.TraceLog("CreateWindow: bar built");
 
@@ -2703,7 +2713,7 @@ namespace ClaudeStats
 
             w.Content = rootBox;
             win = w;
-            win.Closed += delegate { win = null; hwnd = IntPtr.Zero; rows.Clear(); panel = null; rootBox = null; };
+            win.Closed += delegate { win = null; hwnd = IntPtr.Zero; rows.Clear(); panel = null; rootBox = null; barViewbox = null; };
             if (DataEngine.Trace) DataEngine.TraceLog("CreateWindow: content ready");
 
             win.Show();
@@ -2898,35 +2908,62 @@ namespace ClaudeStats
                 compB = (int)Math.Round(rc.Bottom - fbGap * scale);
             }
 
-            // the bar is 680 CSS wide (484 when docked below the input box) but never wider than the input box;
-            // the panel keeps 540 (shrinks with the chat column); collapsed it shrinks to a compact pill
-            // (only the token speed), still left-aligned with the input box
-            double fullBarCss = Math.Max(240.0, Math.Min(barBelow ? BAR_W_BELOW : BAR_W, compWcss));
+            // the bar is 680 CSS wide but never wider than the input box; docked below it hugs its (shorter,
+            // plan-less) content up to BAR_W_BELOW and uses the compact BAR_H_BELOW height; the panel keeps 540
+            // (shrinks with the chat column); collapsed it shrinks to a compact pill (only the token speed)
+            double barHcss = barBelow ? BAR_H_BELOW : BAR_H;
+            double maxBarCss = barBelow ? Math.Min(BAR_W_BELOW, belowFitCss > 0 ? belowFitCss : BAR_W_BELOW) : BAR_W;
+            double fullBarCss = barBelow
+                ? Math.Max(120.0, Math.Min(maxBarCss, compWcss))
+                : Math.Max(240.0, Math.Min(BAR_W, compWcss));
             double barCss = collapsed ? Math.Min(BAR_W_COLLAPSED, fullBarCss) : fullBarCss;
             double panelCss = Math.Min(PANEL_W, Math.Max(barCss, Math.Min(BAR_W, compWcss)));
-            if (barBorder != null && Math.Abs(barBorder.Width - barCss) > 0.5) barBorder.Width = barCss;
-            if (panel != null && Math.Abs(panel.Width - panelCss) > 0.5) panel.Width = panelCss;
+            double padX = barBelow ? BAR_PAD_BELOW : BAR_PAD;
+            if (barViewbox != null && Math.Abs(barViewbox.Margin.Left - padX) > 0.1) barViewbox.Margin = new Thickness(padX, 0, padX, 0);
+            // above the input box: left-aligned with it; below the input box: starts past the left footer
+            // controls (无文件夹 / 本地) so both those and the right model label stay uncovered
+            if (barBorder != null)
+            {
+                if (Math.Abs(barBorder.Width - barCss) > 0.5) barBorder.Width = barCss;
+                if (Math.Abs(barBorder.Height - barHcss) > 0.5) barBorder.Height = barHcss;
+                double rad = barHcss / 2;
+                if (Math.Abs(barBorder.CornerRadius.TopLeft - rad) > 0.1) barBorder.CornerRadius = new CornerRadius(rad);
+                if (barBorder.HorizontalAlignment != HorizontalAlignment.Left) barBorder.HorizontalAlignment = HorizontalAlignment.Left;
+            }
+            if (panel != null)
+            {
+                if (Math.Abs(panel.Width - panelCss) > 0.5) panel.Width = panelCss;
+                if (panel.HorizontalAlignment != HorizontalAlignment.Left) panel.HorizontalAlignment = HorizontalAlignment.Left;
+            }
 
-            int barW = (int)Math.Round(barCss * scale), barH = (int)Math.Round(BAR_H * scale);
-            // left-aligned with the input box: floating just above its top edge, or just below its bottom edge
-            // when "将悬浮条移到聊天框下方" is selected in the tray menu
-            int barLeft = compL;
-            int barTop = barBelow
-                ? compB + (int)Math.Round(BAR_BELOW_GAP * scale)
-                : compT - (int)Math.Round(BAR_ABOVE_GAP * scale) - barH;
+            int barW = (int)Math.Round(barCss * scale), barH = (int)Math.Round(barHcss * scale);
+            int barLeft = barBelow ? compL + (int)Math.Round(BAR_BELOW_LEFT * scale) : compL;
             if (barBelow)
             {
-                // keep the bar inside the app window when there is little room below the input box
+                // never spill past the right edge of the input box
+                int maxLeft = compL + (int)Math.Round(compWcss * scale) - barW;
+                if (barLeft > maxLeft) barLeft = maxLeft;
+            }
+            int barTop;
+            if (barBelow)
+            {
+                // vertically centered in the blank band between the bottom edge of the input box and the
+                // bottom of the app window (the footer row that holds 无文件夹 / 本地 ... model label)
+                int minTop = compB + (int)Math.Round(BAR_BELOW_GAP * scale);
                 int maxTop = rc.Bottom - (int)Math.Round(2 * scale) - barH;
+                int centered = compB + (rc.Bottom - compB - barH) / 2;
+                barTop = centered;
+                if (barTop < minTop) barTop = minTop;
                 if (barTop > maxTop) barTop = maxTop;
             }
+            else barTop = compT - (int)Math.Round(BAR_ABOVE_GAP * scale) - barH;
 
             int x, y, w, h;
             if (!expanded || collapsed) { x = barLeft; y = barTop; w = barW; h = barH; }
             else
             {
                 w = (int)Math.Round(Math.Max(barCss, panelCss) * scale);
-                h = (int)Math.Round((PANEL_H + GAP + BAR_H) * scale);
+                h = (int)Math.Round((PANEL_H + GAP + barHcss) * scale);
                 x = barLeft;                                  // panel and bar share the same left edge
                 int minX = rc.Left + (int)Math.Round(8 * scale);
                 int maxX = rc.Right - w - (int)Math.Round(8 * scale);
@@ -3056,23 +3093,23 @@ namespace ClaudeStats
         // remaining-% progress bar that turns amber <=30% and red <=10%).
         void BarLabel(string text, Brush fg)
         {
-            TextBlock tb = T(text, BAR_FONT_LABEL, fg); tb.Margin = new Thickness(0, 0, 5, 0);
+            TextBlock tb = T(text, barFontLbl, fg); tb.Margin = new Thickness(0, 0, barDotM, 0);
             barPanel.Children.Add(tb);
         }
         void BarValue(string text, Brush fg, bool bold)
         {
-            TextBlock tb = T(text, BAR_FONT, fg); if (bold) tb.FontWeight = FontWeights.SemiBold;
+            TextBlock tb = T(text, barFontVal, fg); if (bold) tb.FontWeight = FontWeights.SemiBold;
             barPanel.Children.Add(tb);
         }
         void BarDot()
         {
-            TextBlock d = T("·", BAR_FONT_LABEL, Skin.Muted); d.Margin = new Thickness(5, 0, 5, 0);
+            TextBlock d = T("·", barFontLbl, Skin.Muted); d.Margin = new Thickness(barDotM, 0, barDotM, 0);
             barPanel.Children.Add(d);
         }
         void BarSep()
         {
             var r = new Shapes.Rectangle();
-            r.Width = 1; r.Height = 15; r.Fill = Skin.Hair; r.Margin = new Thickness(11, 0, 11, 0);
+            r.Width = 1; r.Height = barBelow ? 12 : 15; r.Fill = Skin.Hair; r.Margin = new Thickness(barSepM, 0, barSepM, 0);
             r.VerticalAlignment = VerticalAlignment.Center;
             barPanel.Children.Add(r);
         }
@@ -3129,9 +3166,10 @@ namespace ClaudeStats
             bool hasSession = s != null && s.HasSession;
             bool hasBal = s != null && s.Balances != null && s.Balances.Count > 0;
             PlanQuota barPlan = PlanForBar(s);
-            // docked below the chat box the bar stays short: the plan name + month remaining segment is hidden
-            // (the details panel and the tray tooltip still show it); kept only if nothing else would be shown
-            if (barBelow && barPlan != null && (hasSession || hasBal)) barPlan = null;
+            // docked below the chat box the bar stays short: only the current/last turn segment is shown —
+            // the session total, balance and plan name/month-remaining segments are hidden (the details panel
+            // and the tray tooltip still show them)
+            sb.Append('|').Append(barBelow ? 'b' : 'a');
             sb.Append('|').Append(hasSession ? '1' : '0');
             if (hasSession)
             {
@@ -3146,8 +3184,9 @@ namespace ClaudeStats
                     sb.Append("|L,").Append(Fmt.Tok(lt.TotalTok)).Append(',').Append(Fmt.Dur(lt.DurationSec)).Append(',').Append(Fmt.SpeedTok(lt.Out, lt.ApiMs, lt.DurationSec, false));
                 }
                 else sb.Append("|N");
-                sb.Append("|S,").Append(Fmt.Tok(s.TotalTok)).Append(',').Append(Fmt.Money(s.TotalCost));
             }
+            if (barBelow) return sb.ToString();
+            if (hasSession) sb.Append("|S,").Append(Fmt.Tok(s.TotalTok)).Append(',').Append(Fmt.Money(s.TotalCost));
             if (hasBal)
             {
                 sb.Append("|B,");
@@ -3162,11 +3201,17 @@ namespace ClaudeStats
             string sig = BarSignature(s);
             if (sig == barSig) return;
             barSig = sig;
+            // below the chat box the bar uses a compact style: smaller type, tighter spacing, less padding
+            barFontVal = barBelow ? BAR_FONT_BELOW : BAR_FONT;
+            barFontLbl = barBelow ? BAR_FONT_LABEL_BELOW : BAR_FONT_LABEL;
+            barFontCaret = barBelow ? BAR_FONT_CARET_BELOW : BAR_FONT_CARET;
+            barSepM = barBelow ? BAR_SEP_M_BELOW : BAR_SEP_M;
+            barDotM = barBelow ? BAR_DOT_M_BELOW : BAR_DOT_M;
             barPanel.Children.Clear();
             if (collapsed)
             {
                 // collapsed pill: token speed only, plus the « icon that brings the full bar back
-                TextBlock sp = T(CollapsedSpeed(s), BAR_FONT, Skin.Blue);
+                TextBlock sp = T(CollapsedSpeed(s), barFontVal, Skin.Blue);
                 sp.FontWeight = FontWeights.SemiBold; sp.Margin = new Thickness(0, 0, 4, 0);
                 barPanel.Children.Add(sp);
                 barPanel.Children.Add(BarIcon(true));
@@ -3175,8 +3220,8 @@ namespace ClaudeStats
             bool hasSession = s != null && s.HasSession;
             bool hasBal = s != null && s.Balances != null && s.Balances.Count > 0;
             PlanQuota barPlan = PlanForBar(s);
-            // docked below the chat box the bar stays short: hide the plan name + month remaining segment
-            if (barBelow && barPlan != null && (hasSession || hasBal)) barPlan = null;
+            // docked below the chat box only the current/last turn segment is shown (no session total / balance / plan)
+            if (barBelow) barPlan = null;
             bool first = true;
 
             // 1) current turn (live) — 本轮 while generating, 末轮 when idle
@@ -3205,9 +3250,14 @@ namespace ClaudeStats
                 }
                 first = false;
             }
+            else if (barBelow)
+            {
+                BarLabel("本轮", Skin.Sub); BarValue("—", Skin.Text, false);
+                first = false;
+            }
 
-            // 2) session total
-            if (hasSession || hasBal || barPlan != null)
+            // 2) session total (hidden when docked below the chat box)
+            if (!barBelow && (hasSession || hasBal || barPlan != null))
             {
                 if (!first) BarSep();
                 if (hasSession)
@@ -3223,8 +3273,8 @@ namespace ClaudeStats
                 first = false;
             }
 
-            // 3) quota: balance and/or plan (with a tiny remaining-% progress bar)
-            if (hasBal || barPlan != null)
+            // 3) quota: balance and/or plan (with a tiny remaining-% progress bar); hidden when docked below
+            if (!barBelow && (hasBal || barPlan != null))
             {
                 if (!first) BarSep();
                 if (hasBal)
@@ -3259,14 +3309,23 @@ namespace ClaudeStats
                 }
             }
 
-            TextBlock caret = T(expanded ? "▴" : "▾", BAR_FONT_CARET, Skin.Muted);
-            caret.Margin = new Thickness(10, 0, 0, 0);
+            TextBlock caret = T(expanded ? "▴" : "▾", barFontCaret, Skin.Muted);
+            caret.Margin = new Thickness(barBelow ? 7 : 10, 0, 0, 0);
             barPanel.Children.Add(caret);
 
             // collapse icon » at the right end: shrinks the bar to the speed-only pill
             FrameworkElement collapseBtn = BarIcon(false);
             collapseBtn.Margin = new Thickness(-2, 0, 0, 0);
             barPanel.Children.Add(collapseBtn);
+
+            // below the chat box the bar hugs its content (no fixed-width blank): measure the natural width
+            if (barBelow && barPanel != null)
+            {
+                barPanel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                double nat = barPanel.DesiredSize.Width;
+                if (double.IsNaN(nat) || double.IsInfinity(nat) || nat <= 0) nat = BAR_W_BELOW - 2 * BAR_PAD_BELOW;
+                belowFitCss = Math.Max(120.0, Math.Min(BAR_W_BELOW, Math.Ceiling(nat + 2 * BAR_PAD_BELOW + 1)));
+            }
         }
 
         // ---- details rendering ----------------------------------------------------
