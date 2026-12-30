@@ -19,8 +19,9 @@ Start-Sleep -Milliseconds 300
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'ClaudeStats.lnk') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Startup')) 'ClaudeStats.lnk') -Force -ErrorAction SilentlyContinue
 
-# 3) 删除卸载注册项
+# 3) 删除卸载注册项与程序设置（悬浮条位置偏好）
 Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeStats' -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item 'HKCU:\Software\ClaudeStats' -Recurse -Force -ErrorAction SilentlyContinue
 
 # 4) 删除安装目录里的文件（先删其余文件；脚本自身与目录由 cmd 在进程退出后删除）
 Get-ChildItem $dst -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'uninstall.ps1' } | ForEach-Object {

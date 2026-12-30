@@ -2157,10 +2157,13 @@ namespace ClaudeStats
         // layout constants in DIPs (CSS-like px at 96 dpi, scaled by the Claude window's DPI)
         // v1.3.0 bar: wider, taller pill (680x30) with larger type; it never grows wider than the input box
         const double BAR_W = 680, BAR_H = 30, PANEL_W = 540, PANEL_H = 480, GAP = 6;
+        const double BAR_W_BELOW = 484;          // narrower bar when docked below the input box: the plan segment is hidden there
         const double BAR_W_COLLAPSED = 152;      // compact pill after the collapse icon: only the token speed (+ restore icon)
         const double SIDEBAR_W = 288;
-        // positioning: the bar floats just ABOVE the chat input box, left-aligned with it.
+        // positioning: by default the bar floats just ABOVE the chat input box, left-aligned with it;
+        // the tray menu can move it just BELOW the input box instead (barBelow).
         const double BAR_ABOVE_GAP = 6;          // gap between the bar and the top edge of the input box (CSS px)
+        const double BAR_BELOW_GAP = 6;          // gap between the bar and the bottom edge of the input box when moved below (CSS px)
         const double COMPOSER_W_FALLBACK = 767;  // input box width / height / bottom gap used when UI Automation has no rect yet
         const double COMPOSER_H_FALLBACK = 44, COMPOSER_BOTTOM_GAP = 46;
         const double BAR_FONT = 12.0, BAR_FONT_LABEL = 10.6, BAR_FONT_PLAN = 11.4, BAR_FONT_CARET = 9.5;
@@ -2172,6 +2175,8 @@ namespace ClaudeStats
         WF.NotifyIcon tray;
         Drawing.Icon trayIconOwned;
         WF.ToolStripMenuItem miWidgetToggle; bool widgetHidden = false;   // tray menu: 关闭/打开悬浮窗
+        WF.ToolStripMenuItem miBarPos;
+        bool barBelow = false;              // tray menu: 把悬浮条移到聊天框下方 (default: above the input box)
         bool appWindowOk;                   // the docked app window is on screen (not minimized / hidden)
         string trayTip = "";
         string barSig = "";
@@ -2213,6 +2218,8 @@ namespace ClaudeStats
         public void Start()
         {
             if (DataEngine.Trace) DataEngine.TraceLog("start: ctor done");
+            barBelow = LoadBarBelow();
+            if (Environment.GetEnvironmentVariable("CLAUDESTATS_BELOW") == "1") barBelow = true;   // test hook: start below (not persisted)
             // Electron apps (ChatGPT / Codex Desktop) only publish their UI Automation tree while the Windows
             // "screen reader" flag is on: turn it on for the lifetime of the widget (restored on exit).
             try { srOrig = Native.GetScreenReader(); if (srOrig == 0) { Native.SetScreenReader(1); srChanged = true; } } catch (Exception) { }
@@ -2326,6 +2333,8 @@ namespace ClaudeStats
             var menu = new WF.ContextMenuStrip();
             miWidgetToggle = new WF.ToolStripMenuItem("关闭悬浮窗");
             miWidgetToggle.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { ToggleWidgetVisible(); })); };
+            miBarPos = new WF.ToolStripMenuItem(barBelow ? "将悬浮条移回聊天框上方" : "将悬浮条移到聊天框下方");
+            miBarPos.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { ToggleBarPosition(); })); };
             var miToggle = new WF.ToolStripMenuItem("展开 / 收起详情");
             miToggle.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { ToggleExpand(); })); };
             var miCopy = new WF.ToolStripMenuItem("复制统计摘要");
@@ -2333,6 +2342,7 @@ namespace ClaudeStats
             var miExit = new WF.ToolStripMenuItem("退出 ClaudeStats");
             miExit.Click += delegate { app.Dispatcher.BeginInvoke(new Action(delegate { ExitApp(); })); };
             menu.Items.Add(miWidgetToggle);
+            menu.Items.Add(miBarPos);
             menu.Items.Add(miToggle);
             menu.Items.Add(miCopy);
             menu.Items.Add(new WF.ToolStripSeparator());
@@ -2364,6 +2374,44 @@ namespace ClaudeStats
                 OnPosTick();
                 if (engine != null) engine.RequestRefresh();
             }
+        }
+        // tray menu: 把悬浮条移到聊天框下方 / 移回聊天框上方 — toggles the bar's anchor between the top edge
+        // and the bottom edge of the chat input box; the details panel always opens upward from the bar.
+        // The choice is kept in HKCU\Software\ClaudeStats (BarBelow) so it survives restarts.
+        const string RegKey = @"Software\ClaudeStats";
+        static bool LoadBarBelow()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RegKey))
+                {
+                    if (k == null) return false;
+                    object v = k.GetValue("BarBelow");
+                    return v != null && Convert.ToInt32(v) != 0;
+                }
+            }
+            catch (Exception) { return false; }
+        }
+        static void SaveBarBelow(bool below)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RegKey))
+                {
+                    if (k != null) k.SetValue("BarBelow", below ? 1 : 0, RegistryValueKind.DWord);
+                }
+            }
+            catch (Exception) { }
+        }
+        void ToggleBarPosition()
+        {
+            barBelow = !barBelow;
+            SaveBarBelow(barBelow);
+            if (miBarPos != null) miBarPos.Text = barBelow ? "将悬浮条移回聊天框上方" : "将悬浮条移到聊天框下方";
+            barSig = "";                     // rebuild the bar: the plan segment is hidden below / shown above
+            UpdateBar(lastSnap);
+            lastW = -1;
+            Reposition(true);
         }
         void UpdateTray(Snapshot s)
         {
@@ -2831,12 +2879,12 @@ namespace ClaudeStats
             double mainW = winW - sidebarCss * scale;
 
             // anchor = the chat input box (composer): live rect from UI Automation, else an estimate
-            int compL, compT;
+            int compL, compT, compB;
             double compWcss;
             Snapshot snap = lastSnap;
             if (snap != null && snap.HasComposer)
             {
-                compL = snap.CompL; compT = snap.CompT; compWcss = Math.Max(200.0, (snap.CompR - snap.CompL) / scale);
+                compL = snap.CompL; compT = snap.CompT; compB = snap.CompB; compWcss = Math.Max(200.0, (snap.CompR - snap.CompL) / scale);
             }
             else
             {
@@ -2847,20 +2895,31 @@ namespace ClaudeStats
                 compWcss = Math.Min(fbW, mainW / scale - 60);
                 compL = (int)Math.Round(mainLeft + mainW / 2.0 - compWcss * scale / 2.0);
                 compT = (int)Math.Round(rc.Bottom - (fbGap + fbH) * scale);
+                compB = (int)Math.Round(rc.Bottom - fbGap * scale);
             }
 
-            // the bar is 680 CSS wide but never wider than the input box; the panel keeps 540 (shrinks with the bar);
-            // collapsed it shrinks to a compact pill (only the token speed), still left-aligned with the input box
-            double fullBarCss = Math.Max(240.0, Math.Min(BAR_W, compWcss));
+            // the bar is 680 CSS wide (484 when docked below the input box) but never wider than the input box;
+            // the panel keeps 540 (shrinks with the chat column); collapsed it shrinks to a compact pill
+            // (only the token speed), still left-aligned with the input box
+            double fullBarCss = Math.Max(240.0, Math.Min(barBelow ? BAR_W_BELOW : BAR_W, compWcss));
             double barCss = collapsed ? Math.Min(BAR_W_COLLAPSED, fullBarCss) : fullBarCss;
-            double panelCss = Math.Min(PANEL_W, barCss);
+            double panelCss = Math.Min(PANEL_W, Math.Max(barCss, Math.Min(BAR_W, compWcss)));
             if (barBorder != null && Math.Abs(barBorder.Width - barCss) > 0.5) barBorder.Width = barCss;
             if (panel != null && Math.Abs(panel.Width - panelCss) > 0.5) panel.Width = panelCss;
 
             int barW = (int)Math.Round(barCss * scale), barH = (int)Math.Round(BAR_H * scale);
-            // left-aligned with the input box, floating just above its top edge
+            // left-aligned with the input box: floating just above its top edge, or just below its bottom edge
+            // when "将悬浮条移到聊天框下方" is selected in the tray menu
             int barLeft = compL;
-            int barTop = compT - (int)Math.Round(BAR_ABOVE_GAP * scale) - barH;
+            int barTop = barBelow
+                ? compB + (int)Math.Round(BAR_BELOW_GAP * scale)
+                : compT - (int)Math.Round(BAR_ABOVE_GAP * scale) - barH;
+            if (barBelow)
+            {
+                // keep the bar inside the app window when there is little room below the input box
+                int maxTop = rc.Bottom - (int)Math.Round(2 * scale) - barH;
+                if (barTop > maxTop) barTop = maxTop;
+            }
 
             int x, y, w, h;
             if (!expanded || collapsed) { x = barLeft; y = barTop; w = barW; h = barH; }
@@ -2873,9 +2932,14 @@ namespace ClaudeStats
                 int maxX = rc.Right - w - (int)Math.Round(8 * scale);
                 if (x > maxX) x = maxX;
                 if (x < minX) x = minX;
-                y = barTop + barH - h;
+                y = barTop + barH - h;                        // the details panel always opens upward from the bar
                 int minY = rc.Top + (int)Math.Round(8 * scale);
                 if (y < minY) y = minY;
+                if (barBelow)
+                {
+                    int maxY = rc.Bottom - (int)Math.Round(8 * scale) - h;
+                    if (y > maxY) y = maxY;
+                }
             }
             if (!force && x == lastX && y == lastY && w == lastW && h == lastH) return;
             lastX = x; lastY = y; lastW = w; lastH = h;
@@ -3065,6 +3129,9 @@ namespace ClaudeStats
             bool hasSession = s != null && s.HasSession;
             bool hasBal = s != null && s.Balances != null && s.Balances.Count > 0;
             PlanQuota barPlan = PlanForBar(s);
+            // docked below the chat box the bar stays short: the plan name + month remaining segment is hidden
+            // (the details panel and the tray tooltip still show it); kept only if nothing else would be shown
+            if (barBelow && barPlan != null && (hasSession || hasBal)) barPlan = null;
             sb.Append('|').Append(hasSession ? '1' : '0');
             if (hasSession)
             {
@@ -3108,6 +3175,8 @@ namespace ClaudeStats
             bool hasSession = s != null && s.HasSession;
             bool hasBal = s != null && s.Balances != null && s.Balances.Count > 0;
             PlanQuota barPlan = PlanForBar(s);
+            // docked below the chat box the bar stays short: hide the plan name + month remaining segment
+            if (barBelow && barPlan != null && (hasSession || hasBal)) barPlan = null;
             bool first = true;
 
             // 1) current turn (live) — 本轮 while generating, 末轮 when idle
