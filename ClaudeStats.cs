@@ -2163,7 +2163,7 @@ namespace ClaudeStats
         const double BAR_PAD = 13, BAR_PAD_BELOW = 9;        // left/right inner padding of the bar
         const double BAR_SEP_M = 11, BAR_SEP_M_BELOW = 7;    // spacing around the group separator
         const double BAR_DOT_M = 5, BAR_DOT_M_BELOW = 4;     // spacing around the "·" dot and label gap
-        const double BAR_W_COLLAPSED = 152;      // compact pill after the collapse icon: only the token speed (+ restore icon)
+        const double BAR_W_COLLAPSED = 152;      // max width of the collapsed pill (it hugs its content: speed + restore icon)
         const double SIDEBAR_W = 288;
         // positioning: by default the bar floats just ABOVE the chat input box, left-aligned with it;
         // the tray menu can move it just BELOW the input box instead (barBelow).
@@ -2187,6 +2187,7 @@ namespace ClaudeStats
         string barSig = "";
         Viewbox barViewbox;                 // wraps barPanel (padding changes between above / below dock)
         double belowFitCss;                 // content-hugging width of the compact below-dock bar (CSS px)
+        double collapsedFitCss;             // content-hugging width of the collapsed speed pill (CSS px)
         double barFontVal = BAR_FONT, barFontLbl = BAR_FONT_LABEL, barFontCaret = BAR_FONT_CARET;
         double barSepM = BAR_SEP_M, barDotM = BAR_DOT_M;
 
@@ -2229,6 +2230,7 @@ namespace ClaudeStats
             if (DataEngine.Trace) DataEngine.TraceLog("start: ctor done");
             barBelow = LoadBarBelow();
             if (Environment.GetEnvironmentVariable("CLAUDESTATS_BELOW") == "1") barBelow = true;   // test hook: start below (not persisted)
+            if (Environment.GetEnvironmentVariable("CLAUDESTATS_COLLAPSED") == "1") collapsed = true;   // test hook: start as the compact speed pill
             // Electron apps (ChatGPT / Codex Desktop) only publish their UI Automation tree while the Windows
             // "screen reader" flag is on: turn it on for the lifetime of the widget (restored on exit).
             try { srOrig = Native.GetScreenReader(); if (srOrig == 0) { Native.SetScreenReader(1); srChanged = true; } } catch (Exception) { }
@@ -2916,7 +2918,9 @@ namespace ClaudeStats
             double fullBarCss = barBelow
                 ? Math.Max(120.0, Math.Min(maxBarCss, compWcss))
                 : Math.Max(240.0, Math.Min(BAR_W, compWcss));
-            double barCss = collapsed ? Math.Min(BAR_W_COLLAPSED, fullBarCss) : fullBarCss;
+            double barCss = collapsed
+                ? Math.Min(fullBarCss, collapsedFitCss > 0 ? collapsedFitCss : BAR_W_COLLAPSED)
+                : fullBarCss;
             double panelCss = Math.Min(PANEL_W, Math.Max(barCss, Math.Min(BAR_W, compWcss)));
             double padX = barBelow ? BAR_PAD_BELOW : BAR_PAD;
             if (barViewbox != null && Math.Abs(barViewbox.Margin.Left - padX) > 0.1) barViewbox.Margin = new Thickness(padX, 0, padX, 0);
@@ -3215,6 +3219,12 @@ namespace ClaudeStats
                 sp.FontWeight = FontWeights.SemiBold; sp.Margin = new Thickness(0, 0, 4, 0);
                 barPanel.Children.Add(sp);
                 barPanel.Children.Add(BarIcon(true));
+                // hug the content (speed text + restore icon + side padding) instead of a fixed width
+                barPanel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                double cnat = barPanel.DesiredSize.Width;
+                double cpad = barBelow ? BAR_PAD_BELOW : BAR_PAD;
+                if (double.IsNaN(cnat) || double.IsInfinity(cnat) || cnat <= 0) cnat = BAR_W_COLLAPSED - 2 * cpad;
+                collapsedFitCss = Math.Max(72.0, Math.Min(BAR_W_COLLAPSED, Math.Ceiling(cnat + 2 * cpad + 1)));
                 return;
             }
             bool hasSession = s != null && s.HasSession;

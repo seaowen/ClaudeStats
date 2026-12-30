@@ -1,5 +1,13 @@
 ClaudeStats —— Claude Desktop 余额 / 套餐 / Token / 速度 / 耗时统计挂件
 ======================================================================
+v1.8.3（2026-12-30）：收缩后的速度胶囊按内容自适应宽度（去掉多余留白）
+--------------------------------------------------------------------
+  · 点击 » 收缩后的胶囊不再固定 152px 宽，改为按「速度文字 + « 图标 + 两侧内边距」
+    自动测量宽度（上限仍为 152px，下限 72px）：
+      - 上方模式：如 "170 token/秒 «" 约 130×30（旧 152×30）
+      - 下方模式：约 114×24（旧 152×24，字号/内边距更紧凑所以更短）
+      - 速度文字变长（如四位数）时胶囊自动加宽，显示 "—" 时自动收窄
+  · 版本号 1.8.2 → 1.8.3（ClaudeStats-1.8.3-win64.zip）
 v1.8.2（2026-12-30）：下方模式只保留本轮/末轮速度，放在页脚空位并垂直居中
 --------------------------------------------------------------------
   · 托盘菜单「悬浮条移到下方」后，统计条内容进一步精简：
@@ -237,7 +245,8 @@ v1.2.0（2026-12-26）：悬浮统计条移到输入框上方并左对齐
    · 排布/样式/文案见上方 v1.3.0 说明
    · 左键点击统计条 → 展开/收起上方详情面板（与统计条左对齐）；亦可左键单击托盘图标。
    · 左键点击最右端的 » 收缩图标（v1.7.0）→ 整条收缩为一枚只显示 token 速度的小胶囊
-     （152×30），例如 "78.5 token/秒 «"；点胶囊任意位置或 « 恢复完整统计条。
+     （上方约 130×30、下方约 114×24，按内容自适应，v1.8.3），例如 "78.5 token/秒 «"；
+     点胶囊任意位置或 « 恢复完整统计条。
    · 托盘右键菜单「悬浮条移到下方」（v1.8.0 起；v1.8.1 缩短文字）→ 统计条改贴输入框
      正下方：只保留「本轮/末轮 token · 耗时 · 速度 ▾ »」一段（v1.8.2，隐藏会话、余额、
      套餐段），宽度按内容自适应（约 290–300px）、高度 24px；水平放在「无文件夹 / 本地」
@@ -313,22 +322,23 @@ lastFocusedAt 最大的非归档会话；在 Claude 侧边栏切换对话时自�
   · 开机自启：已设置，%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ClaudeStats.lnk
   · 环境变量 CLAUDESTATS_EXPANDED=1 启动时默认展开（调试用）。
   · 环境变量 CLAUDESTATS_BELOW=1 启动时临时把统计条放到聊天框下方（调试用，不写注册表）。
+  · 环境变量 CLAUDESTATS_COLLAPSED=1 启动时直接以收缩速度胶囊显示（调试用）。
   · 环境变量 CLAUDESTATS_TRACE=1 启动时把启动与刷新耗时写入
     %TEMP%\ClaudeStats-trace.log（排查性能问题用，平时无需设置）。
 
-文件与打包（v1.8.2 · 绿色包）
+文件与打包（v1.8.3 · 绿色包）
 -----------------------------
   源码与构建（本目录）：
     ClaudeStats.cs           主程序源码（C# 5）
-    AssemblyInfo.cs          版本信息（Product/Title/Version 1.8.2.0）
+    AssemblyInfo.cs          版本信息（Product/Title/Version 1.8.3.0）
     app.manifest             清单（DPI 感知，Per-Monitor DPI）
     claude-stats.ico         应用图标（16/32/48/64/256）
     ClaudeStats.exe.config   运行时配置
     build.ps1                重新编译主程序：powershell -ExecutionPolicy Bypass -File build.ps1
-    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.8.2\ 与 zip
+    build_dist.ps1           打包：编译主程序 + 组装绿色包 → dist\ClaudeStats-1.8.3\ 与 zip
     install.ps1 / install.cmd      安装脚本（纯文本 PowerShell）
     uninstall.ps1                  卸载脚本（纯文本 PowerShell，安装时复制到安装目录）
-  dist\ClaudeStats-1.8.2\ 与 dist\ClaudeStats-1.8.2-win64.zip 内含：
+  dist\ClaudeStats-1.8.3\ 与 dist\ClaudeStats-1.8.3-win64.zip 内含：
     ClaudeStats.exe / ClaudeStats.exe.config / claude-stats.ico / README.txt
     install.cmd / install.ps1 / uninstall.ps1
 
@@ -363,7 +373,7 @@ lastFocusedAt 最大的非归档会话；在 Claude 侧边栏切换对话时自�
 可调常量（Controller，单位 CSS 像素，按 Claude 窗口 DPI 自动缩放）
 -----------------------------------------------------------------
   BAR_W = 680            统计条最大宽度（不超过输入框宽）  BAR_H = 30  高度（v1.3.0）
-  BAR_W_COLLAPSED = 152  收缩后速度胶囊的宽度（v1.7.0，只显示 token 速度 + « 图标）
+  BAR_W_COLLAPSED = 152  收缩后速度胶囊的最大宽度（v1.7.0；v1.8.3 起按内容自适应，实际约 114–152）
   BAR_W_BELOW = 300 / BAR_H_BELOW = 24  下方模式统计条的最大宽度（实际按内容自适应）与高度（v1.8.2）
   BAR_BELOW_LEFT = 158   下方模式统计条距输入框左缘的水平偏移（放在「无文件夹 / 本地」之后、模型名之前）
                          垂直位置 = 输入框底边到应用窗口底边条带的垂直居中（v1.8.2）
